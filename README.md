@@ -87,6 +87,17 @@ scripts/wave-status --json
 
 On Windows, use the matching `scripts/<engine>-runner.ps1` and `scripts/wave-launch.ps1` scripts.
 
+## Wave launching & supervision
+
+`wave-launch` runs an ephemeral subagent **in the background** so you can launch multiple workers in parallel across separate git worktrees without writing your own `&` / `nohup` wrapper. Each launch returns immediately with a run ID and tracks its own files under `${SUBAGENTS_STAGE_DIR:-/tmp}`:
+
+- `subagent-<tag>-<rid>.export.json` — structured turn result
+- `subagent-<tag>-<rid>.runner.log` — runner output and errors
+- `subagent-<tag>.report.md` — worker report (or extracted final answer for read-only lanes)
+- `subagent-<tag>-<rid>.done` — completion sentinel (`rc`, `closeout`, `timeout_hit`, `quota_refused`)
+
+Pass `--timeout SEC` for a cancel-file-first watchdog (then `SIGTERM` → `SIGKILL` on Unix, or `taskkill /T /F` on Windows). To monitor running lanes, use `wave-launch --wait-any`, `wave-launch --wait-all`, or `wave-status` — they report `running`, `done`, `stalled`, or `quota_refused` and **never auto-kill** a stalled worker.
+
 ### Optional `agent-telemetry` integration
 
 `wave-launch` runs completely standalone by default (`closeout=standalone` in the `.done` sentinel). If you separately install an `agent-telemetry` companion skill, pass `--telemetry` (or provide `--context "publication-safe one-liner"`) to wrap launches with `begin` / `finish` / `abandon` automatically. Force standalone mode at any time with `--no-telemetry` or `SUBAGENTS_TELEMETRY=0`.
