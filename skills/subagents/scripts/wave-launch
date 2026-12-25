@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# wave-launch - detached parallel launcher for one subagent worker.
+# Standalone by default (no external dependencies beyond sibling *-runner.sh scripts).
+# Optionally integrates with the companion `agent-telemetry` skill when enabled
+# (--telemetry, SUBAGENTS_TELEMETRY=1, or auto-detected when --context is provided).
+#
+# Usage:
+#   wave-launch --engine claude --model sonnet --worktree /path/wt \
+#     --tag lane-a --brief /tmp/lane-a.brief.md \
+#     [--effort high] [--permission auto] [--timeout SEC] [--dry-run] \
+#     [--telemetry | --no-telemetry] \
+#     [--role reviewer] [--task-category audit] [--complexity medium] \
+#     [--context "publication-safe one-liner"]
+#
+# NOTE: default -p auto is enforced read-only ONLY on codex (devin: effectively,
+# permission prompts auto-reject headless). gemini/junie/opencode write files without
+# asking at auto; capy ignores -p entirely (full disk access). For implementation lanes
+# pass --permission accept-edits or stronger per engine; see SKILL.md provider matrix.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+ENGINE="" MODEL="" EFFORT="" WT="" TAG="" BRIEF=""
+ROLE="other" CAT="chore" CX="medium" CONTEXT="" PERM="auto"
+DRY=0 TIMEOUT="" TELEMETRY_MODE=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --engine) ENGINE="${2:-}"; shift 2;;
+    --model) MODEL="${2:-}"; shift 2;;
+    --effort) EFFORT="${2:-}"; shift 2;;
+    --worktree) WT="${2:-}"; shift 2;;
+    --tag) TAG="${2:-}"; shift 2;;
+    --brief) BRIEF="${2:-}"; shift 2;;
+    --role) ROLE="${2:-}"; shift 2;;
+    --task-category) CAT="${2:-}"; shift 2;;
+    --complexity) CX="${2:-}"; shift 2;;
+    --context) CONTEXT="${2:-}"; shift 2;;
+    --permission) PERM="${2:-}"; shift 2;;
+    --timeout) TIMEOUT="${2:-}"; shift 2;;
+    --telemetry) TELEMETRY_MODE="on"; shift;;
+    --no-telemetry) TELEMETRY_MODE="off"; shift;;
+    --dry-run) DRY=1; shift;;
+    -h|--help)
+      sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0;;
+    *) echo "unknown flag: $1" >&2; exit 2;;
+  esac
+done
+
+for v in ENGINE MODEL WT TAG BRIEF; do
+  if [[ -z "${!v}" ]]; then
+    echo "missing required --$(echo "$v" | tr 'A-Z' 'a-z' | tr '_' '-')" >&2
+    exit 2
+  fi
+done
+[[ "$TAG" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo "tag must be filesystem-safe ([a-zA-Z0-9._-]+)" >&2; exit 2; }
+[[ -d "$WT" ]] || { echo "worktree missing: $WT" >&2; exit 2; }
+[[ -f "$BRIEF" ]] || { echo "brief missing: $BRIEF" >&2; exit 2; }
+if [[ -n "$TIMEOUT" && ! "$TIMEOUT" =~ ^[0-9]+$ ]]; then
+  echo "--timeout must be a positive integer (seconds)" >&2
+  exit 2
+fi
+
+RUNNER="$SCRIPT_DIR/${ENGINE}-runner.sh"
+[[ -x "$RUNNER" ]] || { echo "runner missing or not executable: $RUNNER" >&2; exit 2; }
+
+# Resolve optional companion agent-telemetry runner.
+find_telemetry_runner() {
+  local cand
+  if [[ -n "${AGENT_TELEMETRY_RUNNER:-}" && -x "$AGENT_TELEMETRY_RUNNER" ]]; then
+    printf '%s\n' "$AGENT_TELEMETRY_RUNNER"
+    return 0
+  fi
+  if cand="$(command -v agent-telemetry 2>/dev/null)" && [[ -x "$cand" ]]; then
+    printf '%s\n' "$cand"
+    return 0
+  fi
+  cand="$SCRIPT_DIR/../../agent-telemetry/scripts/agent-telemetry-runner.sh"
+  if [[ -x "$cand" ]]; then
+    printf '%s\n' "$cand"
+    return 0
+  fi
+  cand="$HOME/.agents/skills/agent-telemetry/scripts/agent-telemetry-runner.sh"
+  if [[ -x "$cand" ]]; then
+    printf '%s\n' "$cand"
+    return 0
+  fi
+  return 1
+}
+
+if [[ -z "$TELEMETRY_MODE" ]]; then
+  case "${SUBAGENTS_TELEMETRY:-}" in
+    1|true|yes|on) TELEMETRY_MODE="on";;
+    0|false|no|off) TELEMETRY_MODE="off";;
+    "") TELEMETRY_MODE="auto";;
+    *) echo "invalid SUBAGENTS_TELEMETRY value: $SUBAGENTS_TELEMETRY (use 0 or 1)" >&2; exit 2;;
+  esac
+fi
+
+SR=""
+USE_TELEMETRY=0
+case "$TELEMETRY_MODE" in
+  on)
+    if ! SR="$(find_telemetry_runner)"; then
+      echo "telemetry requested but agent-telemetry runner not found (set AGENT_TELEMETRY_RUNNER or pass --no-telemetry)" >&2
+      exit 2
+    fi
+    if [[ -z "$CONTEXT" ]]; then
+      echo "missing required --context when telemetry is enabled" >&2
+      exit 2
+    fi
+    USE_TELEMETRY=1
+    ;;
+  off)
+    USE_TELEMETRY=0
+    ;;
+  auto)
+    if [[ -n "$CONTEXT" ]] && SR="$(find_telemetry_runner)"; then
+      USE_TELEMETRY=1
+    fi
+    ;;
+esac
+
+# devin takes its effort from the model name; its runner rejects -E.
+# When telemetry is active, derive the embedded effort so recorded metadata matches
+# what actually runs (or "embedded" if not encoded in the model id).
+PASS_EFFORT=""
+RECORDED_EFFORT="${EFFORT:-default}"
+if [[ "$ENGINE" == "devin" ]]; then
+  PASS_EFFORT=""
+  EMBEDDED=""
+  case "$MODEL" in
+    *@*) cand="${MODEL##*@}"; case "$cand" in low|medium|high|xhigh|max) EMBEDDED="$cand";; esac;;
+  esac
+  if [[ -z "$EMBEDDED" ]]; then
+    for e in xhigh high medium low max; do
+      case "$MODEL" in *-"$e") EMBEDDED="$e"; break;; esac
+    done
+  fi
+  RECORDED_EFFORT="${EMBEDDED:-embedded}"
+elif [[ -n "$EFFORT" ]]; then
+  PASS_EFFORT="$EFFORT"
+fi
+
+TMPDIR_BASE="${TMPDIR:-/tmp}"
+TMPDIR_BASE="${TMPDIR_BASE%/}"
+STAGE="${TMPDIR_BASE}/subagent-${TAG}"
+REPORT="${STAGE}.report.md"
+WAVE_INDEX="${WAVE_INDEX:-${TMPDIR_BASE}/subagent-wave-index.tsv}"
+
+if [[ "$USE_TELEMETRY" == "1" ]]; then
+  RID="$("$SR" begin --provider "$ENGINE" --model "$MODEL" --effort "$RECORDED_EFFORT" \
+    --session-mode ephemeral --role "$ROLE" --task-category "$CAT" --complexity "$CX" \
+    --context "$CONTEXT" -C "$WT")"
+  [[ -n "$RID" ]] || { echo "agent-telemetry begin returned empty rid" >&2; exit 2; }
+else
+  RAND_HEX=""
+  if command -v python3 >/dev/null 2>&1; then
+    RAND_HEX="$(python3 -c 'import secrets; print(secrets.token_hex(2))' 2>/dev/null || true)"
+  fi
+  if [[ -z "$RAND_HEX" ]]; then
+    RAND_HEX="$(printf '%04x' "$RANDOM")"
+  fi
+  RID="r-$(date -u +%Y%m%dT%H%M%SZ)-${RAND_HEX}"
+fi
+
+EXPORT="${STAGE}-${RID}.export.json"
+LOG="${STAGE}-${RID}.runner.log"
+DONE="${STAGE}-${RID}.done"
+TMARK="${STAGE}-${RID}.timeout"
+CLOSEOUT="${STAGE}-${RID}.closeout.sh"
+rm -f -- "$EXPORT" "$LOG" "$DONE" "$REPORT" "$TMARK"
+
+# --timeout: junie gets it in-band (its client default is 600s and would fire first);
+# everything gets a watchdog at T (or T+120 where the in-band timer needs room for its
+# graceful exit). Runner scripts end in exec, so the watchdog's SIGTERM reaches the python
+# client directly — clients turn cancel-file/SIGTERM into a partial export, not a silent death.
+INBAND_TIMEOUT=""
+WATCHDOG=""
+if [[ -n "$TIMEOUT" ]]; then
+  if [[ "$ENGINE" == "junie" ]]; then
+    INBAND_TIMEOUT="$TIMEOUT"
+    WATCHDOG=$((TIMEOUT + 120))
+  else
+    WATCHDOG="$TIMEOUT"
+  fi
+fi
+
+# Shell-quote every dynamic value embedded into the generated closeout script.
+q() { printf '%q' "$1"; }
+
+RUNNER_ARGS_LINES="RUNNER_ARGS=(ephemeral -m $(q "$MODEL")"
+if [[ -n "$PASS_EFFORT" ]]; then
+  RUNNER_ARGS_LINES+=" -E $(q "$PASS_EFFORT")"
+fi
+if [[ -n "$INBAND_TIMEOUT" ]]; then
+  RUNNER_ARGS_LINES+=" --timeout $(q "$INBAND_TIMEOUT")"
+fi
+RUNNER_ARGS_LINES+=" -p $(q "$PERM") -C $(q "$WT") -f $(q "$BRIEF") --export=$(q "$EXPORT"))"
+
+cat >"$CLOSEOUT" <<CLOSEOF
+#!/usr/bin/env bash
+set -uo pipefail
+rc=0
+RUNNER=$(q "$RUNNER")
+WT=$(q "$WT")
+TAG=$(q "$TAG")
+RID=$(q "$RID")
+EXPORT=$(q "$EXPORT")
+REPORT=$(q "$REPORT")
+LOG=$(q "$LOG")
+DONE=$(q "$DONE")
+TMARK=$(q "$TMARK")
+WATCHDOG=$(q "$WATCHDOG")
+USE_TELEMETRY=$(q "$USE_TELEMETRY")
+SR=$(q "$SR")
+${RUNNER_ARGS_LINES}
+
+rm -f -- "\$TMARK"
+"\$RUNNER" "\${RUNNER_ARGS[@]}" >"\$LOG" 2>&1 &
+wpid=\$!
+wdog=""
+if [[ -n "\$WATCHDOG" ]]; then
+  ( sleep "\$WATCHDOG" && touch "\$TMARK" && touch "\${EXPORT}.cancel" 2>/dev/null && kill -TERM "\$wpid" 2>/dev/null && sleep 20 && kill -KILL "\$wpid" 2>/dev/null ) &
+  wdog=\$!
+fi
+wait "\$wpid" || rc=\$?
+if [[ -n "\$wdog" ]]; then
+  kill "\$wdog" 2>/dev/null || true
+  wait "\$wdog" 2>/dev/null || true
+fi
+
+# Read-only and cloud workers cannot write the report file: keep a worker-written one,
+# else extract the final answer of a successful run from the export.
+report_source=none
+if [[ -s "\$REPORT" ]]; then
+  report_source=worker
+elif [[ "\$rc" == 0 && -s "\$EXPORT" ]]; then
+  PY_BIN="\$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
+  if [[ -n "\$PY_BIN" ]] && "\$PY_BIN" -I -c '
+import json, os, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+text = d.get("text") or ""
+if d.get("isError") or not text.strip():
+    sys.exit(1)
+with os.fdopen(os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+    f.write(text)
+' "\$EXPORT" "\$REPORT" 2>>"\$LOG"; then
+    report_source=final-answer
+  fi
+fi
+
+# Exit 75 indicates the runner was refused for quota.
+quota_refused=no
+QUOTA=()
+if [[ "\$rc" == 75 ]]; then
+  quota_refused=yes
+  QUOTA=(--quota-refused)
+fi
+
+if [[ "\$USE_TELEMETRY" == "1" ]]; then
+  if [[ -s "\$EXPORT" ]]; then
+    FROM_REPORT=()
+    [[ -s "\$REPORT" ]] && FROM_REPORT=(--from-report "\$REPORT")
+    if "\$SR" finish --id "\$RID" -C "\$WT" --export="\$EXPORT" "\${FROM_REPORT[@]}" "\${QUOTA[@]}" >>"\$LOG" 2>&1; then
+      closeout=finished
+    else
+      closeout=finish_failed
+    fi
+  else
+    if "\$SR" abandon --id "\$RID" "\${QUOTA[@]}" >>"\$LOG" 2>&1; then
+      closeout=abandoned
+    else
+      closeout=abandon_failed
+    fi
+  fi
+else
+  closeout=standalone
+fi
+
+thit=no
+[[ -f "\$TMARK" || "\$rc" == "124" ]] && thit=yes
+printf 'rid=%s\ntag=%s\nrc=%s\ncloseout=%s\ntimeout_hit=%s\nquota_refused=%s\nexport=%s\nreport=%s\nreport_source=%s\nlog=%s\n' \\
+  "\$RID" "\$TAG" "\$rc" "\$closeout" "\$thit" "\$quota_refused" "\$EXPORT" "\$REPORT" "\$report_source" "\$LOG" >"\$DONE"
+CLOSEOF
+chmod +x "$CLOSEOUT"
+
+MODE_LABEL="standalone"
+[[ "$USE_TELEMETRY" == "1" ]] && MODE_LABEL="telemetry"
+
+if [[ "$DRY" == "1" ]]; then
+  echo "dry run: rid=$RID mode=$MODE_LABEL closeout=$CLOSEOUT"
+  if [[ "$USE_TELEMETRY" == "1" ]]; then
+    echo "NOTE: rid $RID is pending — close it: $SR abandon --id $RID"
+  fi
+  exit 0
+fi
+
+# Detach stdio so callers piping stdout (e.g. | tail) do not block until the worker ends.
+"$CLOSEOUT" >/dev/null 2>&1 </dev/null &
+printf '%s\t%s\t%s\t%s\n' "$RID" "$TAG" "$DONE" "$WT" >>"$WAVE_INDEX"
+echo "launched rid=$RID mode=$MODE_LABEL tag=$TAG done=$DONE"
