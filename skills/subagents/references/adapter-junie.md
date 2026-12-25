@@ -4,13 +4,13 @@ Transport: JetBrains Junie over ACP (`junie --acp true`, stdio JSON-RPC) via `sc
 
 ## Specifics
 - auth: JetBrains account via `junie` CLI login, or `JUNIE_AUTH_TOKEN` / `-a`
-- default model `junie-lite` — free lane on a JetBrains account; `junie-runner.sh models` lists the live catalog
+- default model `junie-lite` — free lane on a JetBrains account (promotional deadline `2026-12-31` until rechecked); `junie-runner.sh models` lists the live catalog
 - effort: `-E` maps to junie's reasoning levels; default `high` (`JUNIE_SUBAGENT_EFFORT`)
 - ephemeral = new session → prompt → export → close+delete session. Persistent = pinned sessionId in the state dir, resumable via `continue`/`run`
 - quota: `junie-runner.sh quota` — JetBrains AI credits window
 
 ## Permission semantics — write-probe verified 2026-12-25
-- **`-p auto` (the default) approves EVERYTHING** — skip-permissions + native auto mode; a probe task wrote files with zero human approval. Never point a default junie lane at a tree you cannot afford modified
+- **`-p auto` (the default) approves EVERYTHING** — skip-permissions + native auto mode; a probe task wrote files with zero human approval (`2026-12-25`). Never point a default junie lane at a tree you cannot afford modified. Unknown `-p` values hard-error with the valid list.
 - `-p read-only`/`plan`/`ask`: permission requests auto-reject headless → effectively read-only; use for review lanes
 - `-p accept-edits`: approves only `edit`-kind tool calls; shell/web stay denied
 - `dangerous`/`bypass`/`yolo`/`agent-full-access` → native bypass

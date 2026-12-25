@@ -39,16 +39,31 @@ except ImportError:  # POSIX
     msvcrt = None  # type: ignore[assignment]
 
 
+DEFAULT_PERMISSION_MODE = "auto"
+
 PERMISSION_MODE_MAP = {
     "dangerous": "bypass",
     "bypass": "bypass",
+    "agent-full-access": "bypass",
+    "full-access": "bypass",
     "accept-edits": "accept-edits",
+    "workspace-write": "accept-edits",
     "code": "accept-edits",
     "smart": "smart",
     "auto": "ask",
     "ask": "ask",
+    "read-only": "ask",
+    "readonly": "ask",
     "plan": "plan",
 }
+
+
+def resolve_permission_mode(raw: str) -> str:
+    key = (raw or DEFAULT_PERMISSION_MODE).strip().lower()
+    if key not in PERMISSION_MODE_MAP:
+        valid = ", ".join(sorted(PERMISSION_MODE_MAP))
+        raise AcpError(f"Invalid permission mode '{raw}'. Expected one of: {valid}")
+    return PERMISSION_MODE_MAP[key]
 
 
 class AcpError(RuntimeError):
@@ -336,7 +351,7 @@ class AcpClient:
         process_model: str | None = None,
         agent_type: str | None = None,
         cloud: bool = False,
-        permission_mode: str = "dangerous",
+        permission_mode: str = DEFAULT_PERMISSION_MODE,
         verbosity: int = 0,
         stream_text: bool = True,
     ) -> None:
@@ -345,7 +360,7 @@ class AcpClient:
         self.process_model = process_model
         self.agent_type = agent_type
         self.cloud = cloud
-        self.acp_mode = PERMISSION_MODE_MAP.get(permission_mode, permission_mode)
+        self.acp_mode = resolve_permission_mode(permission_mode)
         self.verbosity = verbosity
         self.stream_text = stream_text
 
@@ -564,7 +579,7 @@ class AcpClient:
 
         if method == "session/request_permission":
             options = params.get("options") or []
-            chosen_id = self._select_permission_option(options)
+            chosen_id = self._select_permission_option(options, params=params)
             if chosen_id is not None:
                 result: dict[str, Any] = {"outcome": {"outcome": "selected", "optionId": chosen_id}}
             else:
@@ -580,18 +595,29 @@ class AcpClient:
             }
         )
 
-    def _select_permission_option(self, options: list[dict[str, Any]]) -> str | None:
+    def _select_permission_option(
+        self,
+        options: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+    ) -> str | None:
         if not options:
             return None
+        tool_kind = str(((params or {}).get("toolCall") or {}).get("kind") or "").strip().lower()
         if self.acp_mode in ("ask", "plan"):
             preferred_kinds = ("reject_once", "reject_always")
+        elif self.acp_mode == "accept-edits":
+            preferred_kinds = (
+                ("allow_always", "allow_once")
+                if tool_kind == "edit"
+                else ("reject_once", "reject_always")
+            )
         else:
             preferred_kinds = ("allow_always", "allow_once")
         for kind in preferred_kinds:
             for opt in options:
                 if opt.get("kind") == kind and opt.get("optionId"):
                     return str(opt["optionId"])
-        return str(options[0].get("optionId")) if options[0].get("optionId") else None
+        return None
 
     def _handle_notification(self, msg: dict[str, Any]) -> None:
         method = msg.get("method", "")
@@ -841,7 +867,7 @@ Commands:
 
 Options (for ephemeral, run, continue, new, resume):
   -m, --model <model>            Model to use (default: {default_model})
-  -p, --permission-mode <mode>   Mode: dangerous|bypass|accept-edits|smart|auto|ask|plan
+  -p, --permission-mode <mode>   Mode: auto|read-only|ask|plan|accept-edits|smart|bypass|dangerous
                                  (default: {default_perm})
   -t, --tag <name>               Named persistent session slot within the workspace
   -f, --prompt-file <file>       Load prompt text from a file instead of argument
@@ -860,7 +886,7 @@ Options (for ephemeral, run, continue, new, resume):
 Environment Variables:
   DEVIN_BIN                      Explicit path to devin executable
   DEVIN_MODEL                    Default model (fallback: swe-2-1-max)
-  DEVIN_PERMISSION_MODE          Default permission mode (fallback: dangerous)
+  DEVIN_PERMISSION_MODE          Default permission mode (fallback: auto)
   DEVIN_VERBOSITY                Default verbosity level 0-3 (fallback: 0)
   DEVIN_PROCESS_MODEL            Default ACP process model (daemon|in-process)
   DEVIN_SESSION_ID               Override pinned session ID externally (when --tag unset)
@@ -908,7 +934,7 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any], list[str]]:
     opts: dict[str, Any] = {
         "model": (os.environ.get("DEVIN_MODEL") or "").strip() or "swe-2-1-max",
         "model_explicit": False,
-        "permission_mode": (os.environ.get("DEVIN_PERMISSION_MODE") or "").strip() or "dangerous",
+        "permission_mode": (os.environ.get("DEVIN_PERMISSION_MODE") or "").strip() or DEFAULT_PERMISSION_MODE,
         "tag": "",
         "prompt_file": "",
         "cwd": "",
@@ -945,12 +971,12 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any], list[str]]:
         elif arg.startswith("--model="):
             opts["model"] = arg.split("=", 1)[1]
             opts["model_explicit"] = True
-        elif arg in ("-p", "--permission-mode"):
+        elif arg in ("-p", "--permission", "--permission-mode"):
             i += 1
             if i >= len(rest):
                 raise AcpError(f"{arg} requires a permission mode.")
             opts["permission_mode"] = rest[i]
-        elif arg.startswith("--permission-mode="):
+        elif arg.startswith("--permission-mode=") or arg.startswith("--permission="):
             opts["permission_mode"] = arg.split("=", 1)[1]
         elif arg in ("-t", "--tag"):
             i += 1
@@ -1030,6 +1056,9 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any], list[str]]:
         else:
             positional.append(arg)
         i += 1
+
+    if cmd in ("ephemeral", "run", "continue", "new", "resume"):
+        resolve_permission_mode(str(opts["permission_mode"]))
 
     return cmd, opts, positional
 
@@ -1564,7 +1593,7 @@ def main(argv: list[str]) -> int:
         return 1
 
     default_model = (os.environ.get("DEVIN_MODEL") or "").strip() or "swe-2-1-max"
-    default_perm = (os.environ.get("DEVIN_PERMISSION_MODE") or "").strip() or "dangerous"
+    default_perm = (os.environ.get("DEVIN_PERMISSION_MODE") or "").strip() or DEFAULT_PERMISSION_MODE
 
     if cmd == "help":
         show_help(default_model, default_perm)

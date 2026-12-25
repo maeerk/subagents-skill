@@ -19,11 +19,13 @@
 
 | CLI `--permission-mode` | ACP `modeId` | Behavior |
 |---|---|---|
-| `dangerous`, `bypass` | `bypass` | Auto-approves all tool calls & `session/request_permission` |
-| `accept-edits`, `code` | `accept-edits` | Auto-approves workspace edits |
+| `dangerous`, `bypass`, `agent-full-access`, `full-access` | `bypass` | Auto-approves all tool calls & `session/request_permission` |
+| `accept-edits`, `workspace-write`, `code` | `accept-edits` | Auto-approves `edit`-kind tool calls only; rejects other kinds |
 | `smart` | `smart` | Auto-approves actions judged safe |
-| `auto`, `ask` | `ask` | Read-only / question-answering mode |
+| `auto` *(default)*, `ask`, `read-only`, `readonly` | `ask` | Read-only / headless prompts auto-reject (verified `2026-12-25`) |
 | `plan` | `plan` | Planning mode without code edits |
+
+Unknown `-p` values hard-error with the valid mode list; missing preferred option kinds return `cancelled` (never falling back to `options[0]`).
 
 ## Session Pinning & Cleanup
 

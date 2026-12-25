@@ -19,9 +19,11 @@
 | CLI `-p` | skip-permissions + native mode | Behavior headless |
 |---|---|---|
 | `auto` (default), `smart` | yes + `auto` | **approves EVERYTHING — writes files without asking (probe-verified)** |
-| `accept-edits`, `code`, `edit` | no + `accept-edits` | approves `edit`-kind tool calls only; shell/web auto-rejected |
-| `ask`, `plan`, `read-only` | no + native mode | permission requests auto-reject → effectively read-only; use for review lanes |
+| `accept-edits`, `workspace-write`, `code`, `edit` | no + `accept-edits` | approves `edit`-kind tool calls only; shell/web auto-rejected |
+| `ask`, `plan`, `read-only`, `readonly` | no + native mode | permission requests auto-reject → effectively read-only; use for review lanes |
 | `dangerous`, `bypass`, `yolo`, `agent-full-access` | yes + `bypass` | no mediation at all |
+
+Unknown `-p` values hard-error with the valid mode list. `junie-lite` free promotional access is treated as deadline `2026-12-31` until rechecked.
 
 ## Timeouts
 

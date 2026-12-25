@@ -1610,12 +1610,12 @@ def parse_args(argv: List[str]) -> Tuple[str, Dict[str, Any], List[str]]:
         elif arg.startswith("--effort=") or arg.startswith("--reasoning-effort="):
             opts["effort"] = _parse_effort(arg.split("=", 1)[1])
             opts["effort_explicit"] = True
-        elif arg in ("-p", "--permission-mode"):
+        elif arg in ("-p", "--permission", "--permission-mode"):
             i += 1
             if i >= len(rest):
                 raise GeminiClientError(arg + " requires a permission mode.")
             opts["permission_mode"] = rest[i]
-        elif arg.startswith("--permission-mode="):
+        elif arg.startswith("--permission-mode=") or arg.startswith("--permission="):
             opts["permission_mode"] = arg.split("=", 1)[1]
         elif arg in ("-t", "--tag"):
             i += 1
@@ -1709,6 +1709,9 @@ def parse_args(argv: List[str]) -> Tuple[str, Dict[str, Any], List[str]]:
 
     if opts["auth_method"]:
         os.environ["GEMINI_SUBAGENT_AUTH_METHOD"] = str(opts["auth_method"])
+
+    if cmd in ("ephemeral", "run", "continue", "new", "resume"):
+        normalize_permission_mode(str(opts["permission_mode"]))
 
     return cmd, opts, positional
 

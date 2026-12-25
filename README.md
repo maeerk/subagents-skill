@@ -9,14 +9,14 @@ Works with any Agent Skills–compatible host (Claude Code, Codex, Cursor, Antig
 | Engine | CLI prerequisite | Transport | Auth | Cost tier | Read-only via `-p` |
 |---|---|---|---|---|---|
 | **claude** | `claude` | `claude -p` stream-json | claude.ai OAuth / `ANTHROPIC_API_KEY` | Subscription | Explicit `-p read-only` (classifier at `auto`) |
-| **codex** | `codex` | `codex app-server` JSON-RPC 2.0 | `~/.codex` / `OPENAI_API_KEY` | Subscription | Yes (`-p auto` enforces read-only sandbox) |
-| **devin** | `devin` | `devin acp` JSON-RPC | browser login / `DEVIN_API_KEY` | Free `swe-*` / metered vendor models | Yes (`-p auto` auto-rejects prompts headless) |
-| **gemini** | `agy` | `agy acp` JSON-RPC | `agy` login / `GEMINI_API_KEY` | Subscription | Explicit `-p read-only` (`auto` writes) |
-| **junie** | `junie` | `junie --acp true` JSON-RPC | JetBrains account / `JUNIE_AUTH_TOKEN` | Free `junie-lite` / subscription | Explicit `-p read-only` (`auto` writes) |
-| **capy** | `capy` dock paired | REST + SSE cloud threads | `CAPY_API_KEY` + paired dock | Free `particle-1` / credits | **No** (`-p` ignored; full disk access) |
-| **opencode** | `opencode` (`1.19.6`) | `opencode run --format json` | none (Zen free) / optional BYOK | Rotating zero-cost catalog | Explicit `-p read-only` (`auto` writes) |
+| **codex** | `codex` | `codex app-server` JSON-RPC 2.0 | `~/.codex` / `OPENAI_API_KEY` | Subscription | Yes (`-p auto` enforces read-only sandbox; verified `2026-12-25`) |
+| **devin** | `devin` | `devin acp` JSON-RPC | browser login / `DEVIN_API_KEY` | Free `swe-*` / metered vendor models | Yes (`-p auto` auto-rejects prompts headless; verified `2026-12-25`) |
+| **gemini** | `agy` | `agy acp` JSON-RPC | `agy` login / `GEMINI_API_KEY` | Subscription | Explicit `-p read-only` (`auto` writes; verified `2026-12-25`) |
+| **junie** | `junie` | `junie --acp true` JSON-RPC | JetBrains account / `JUNIE_AUTH_TOKEN` | Free `junie-lite` (`2026-12-31` deadline) / sub | Explicit `-p read-only` (`auto` writes; verified `2026-12-25`) |
+| **capy** | `capy` dock paired | REST + SSE cloud threads | `CAPY_API_KEY` + paired dock | Free `particle-1` / credits | **No** (refuses `-p read-only\|plan\|ask`; full disk access) |
+| **opencode** | `opencode` (`1.19.6`) | `opencode run --format json` | none (Zen free) / optional BYOK | Rotating zero-cost catalog | Explicit `-p read-only` (`auto` writes; verified `2026-12-25`) |
 
-You only need the CLIs for the engines you intend to use.
+All 7 engines default to `-p auto` and fail closed on unknown `-p` values. You only need the CLIs for the engines you intend to use.
 
 ## Install from GitHub
 
@@ -60,8 +60,9 @@ New-Item -ItemType Junction -Path "$env:USERPROFILE\.agents\skills\subagents" `
 From inside the installed `skills/subagents/` directory (or using its full path):
 
 ```bash
-# 1. Check auth and live quotas across installed engines (zero token cost)
+# 1. Check auth, live quotas, and ranked recommendations (zero token cost)
 python3 scripts/quota-summary.py --refresh
+python3 scripts/quota-summary.py --recommend --size medium --require read-only --proprietary --json
 
 # 2. List live model catalogs
 scripts/codex-runner.sh models
@@ -76,10 +77,12 @@ scripts/claude-runner.sh run --tag worker-a -C /path/to/worktree "implement feat
 scripts/claude-runner.sh continue --tag worker-a "add unit tests"
 scripts/claude-runner.sh cleanup --tag worker-a
 
-# 5. Launch a detached parallel wave worker (standalone by default)
+# 5. Launch a detached parallel wave worker (standalone by default) and supervise
 scripts/wave-launch --engine claude --model sonnet --effort high \
   --worktree /path/to/worktree --tag lane-a --brief /tmp/lane-a.brief.md \
   --permission accept-edits --timeout 5400
+scripts/wave-launch --wait-any lane-a lane-b --stall-minutes 10
+scripts/wave-status --json
 ```
 
 On Windows, use the matching `scripts/<engine>-runner.ps1` and `scripts/wave-launch.ps1` scripts.
@@ -99,9 +102,14 @@ On Windows, use the matching `scripts/<engine>-runner.ps1` and `scripts/wave-lau
 
 ```text
 subagents-skill/
+├── .github/workflows/ci.yml        # Automated unit & syntax checks (Python 3.9 & 3.12)
 ├── plugin.json                     # Antigravity plugin manifest
 ├── LICENSE                         # MIT License
 ├── README.md
+├── tests/                          # Offline zero-token unittest suites
+│   ├── test_permissions.py
+│   ├── test_quota_recommend.py
+│   └── test_wave_supervision.py
 └── skills/
     └── subagents/
         ├── SKILL.md                # Main skill entry point (progressive disclosure)
@@ -109,7 +117,8 @@ subagents-skill/
         │   ├── <engine>-runner.{sh,ps1}
         │   ├── <engine>-client.py / <engine>-acp-client.py
         │   ├── wave-launch{,.ps1}  # Detached parallel launcher (telemetry-optional)
-        │   └── quota-summary.py    # Standalone cross-engine quota & pacing table
+        │   ├── wave-status         # wait-any / wait-all / stall-flag supervisor
+        │   └── quota-summary.py    # Standalone quota overview & --recommend router
         └── references/
             ├── orchestration.md    # Multi-worker wave, stall, review & merge playbook
             ├── adapter-<engine>.md # Per-engine quirks & field notes (7 files)

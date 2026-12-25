@@ -42,24 +42,32 @@ R=scripts/<engine>-runner.sh
 
 **Session semantics**: *ephemeral* runs delete their managed session on completion or cancellation; *persistent* runs pin a session ID per canonical cwd+tag in `~/.cache/<engine>-subagent/sessions/` with a per-pin lock.
 
-## 2. Parallel waves & cross-engine quota checks
+## 2. Parallel waves, quota routing & supervision
 
-Check live quotas and model catalogs before launching a wave (zero token cost):
+Check live quotas or get ranked lane recommendations before launching a wave (zero token cost):
 
 ```bash
 python3 scripts/quota-summary.py --refresh          # add --json for routing scripts
+python3 scripts/quota-summary.py --recommend --size medium [--require read-only|write] [--proprietary] [--json]
 ```
 
-Launch detached parallel workers with `scripts/wave-launch` (`scripts/wave-launch.ps1` on Windows):
+`--recommend` ranks free lanes first, then subscription lanes by bottleneck headroom, and unknown/unreachable quota lanes last (`quota unknown`). It excludes `capy` on `--require read-only`, excludes `capy`/`opencode` free lanes on `--proprietary`, flags `swe-2-1-max`'s 1-lane throttle, and treats `junie-lite`'s free promotional period as deadline `2026-12-31` until rechecked.
+
+Launch detached parallel workers and supervise them with `scripts/wave-launch` (`scripts/wave-launch.ps1` on Windows) and `scripts/wave-status`:
 
 ```bash
 scripts/wave-launch --engine claude --model sonnet --effort high \
   --worktree /path/wt --tag lane-a --brief /tmp/lane-a.brief.md \
   --permission accept-edits \
   --timeout 5400
+
+# Wait for the first finisher or all lanes (read-only; flag-only stall check, never auto-kills)
+scripts/wave-launch --wait-any lane-a lane-b --stall-minutes 10
+scripts/wave-launch --wait-all lane-a lane-b --json
+scripts/wave-status --stall-minutes 10 --json
 ```
 
-`wave-launch` is **standalone by default** (`closeout=standalone` in the `.done` sentinel) — it runs detached with closed stdin, optional cancel-file-first watchdog timeout, final-answer report extraction for answer-in-text lanes, and quota-refusal detection (`rc=75` → `quota_refused=yes`). If the optional companion `agent-telemetry` skill is installed, pass `--telemetry` (or supply `--context`) to record runs automatically; see [references/orchestration.md](references/orchestration.md).
+`wave-launch` is **standalone by default** (`closeout=standalone` in the `.done` sentinel) — it stages artifacts under `${SUBAGENTS_STAGE_DIR:-/tmp}`, runs detached with closed stdin, optional cancel-file-first watchdog timeout, final-answer report extraction for answer-in-text lanes, and quota-refusal detection (`rc=75` → `quota_refused=yes`). If the optional companion `agent-telemetry` skill is installed, pass `--telemetry` (or supply `--context`) to record runs automatically; see [references/orchestration.md](references/orchestration.md).
 
 ## 3. Provider matrix & verified `-p auto` safety
 
@@ -67,14 +75,14 @@ scripts/wave-launch --engine claude --model sonnet --effort high \
 |---|---|---|---|---|---|---|---|
 | default model | `haiku` | `gpt-6-luna` | `swe-2-1-max` | `gemini-4-hydrogen-medium` | `junie-lite` | `particle/particle-1` | `opencode/deepseek-v4.1-flash-free` (or `freeai/auto/*:free`) |
 | effort default | `medium` | `medium` | (in model id) | `medium` | `high` | `high` | unset (best-effort `--variant`) |
-| runner default `-p` | `auto` | `agent-full-access` | `dangerous`/`bypass` | `auto` | `auto` | (autonomous) | `auto`→`--auto` |
+| runner default `-p` | `auto` | `auto` (read-only) | `auto` (`ask`) | `auto` | `auto` | `auto` (full disk!) | `auto`→`--auto` |
 | auth | claude.ai OAuth | `~/.codex` sub | per-connection browser | `agy` login | JetBrains account | `CAPY_API_KEY` + dock | none |
-| cost / privacy | sub · confidential | sub · confidential | free `swe` / metered vendors · confidential | sub · confidential | free `junie-lite` / sub | free `particle` / credits · **cloud** | free rotating catalog · **external** |
+| cost / privacy | sub · confidential | sub · confidential | free `swe` / metered vendors · confidential | sub · confidential | free `junie-lite` (deadline `2026-12-31` until rechecked) / sub | free `particle` / credits · **cloud** | free rotating catalog · **external** |
 | adapter notes | [claude](references/adapter-claude.md) | [codex](references/adapter-codex.md) | [devin](references/adapter-devin.md) | [gemini](references/adapter-gemini.md) | [junie](references/adapter-junie.md) | [capy](references/adapter-capy.md) | [opencode](references/adapter-opencode.md) |
 
 OpenCode BYOK free routes (`freeai/auto/coding:free`, `freeai/auto/reasoning:free`, `freeai/auto/chat:free`, configured in `~/.config/opencode/opencode.jsonc`) act as meta-routers with automatic fallback when direct Zen models hit rate limits. Note: pin OpenCode to `1.19.6` (v2 changes `--dir`/`--variant`), and expect `npm:`-plugin providers to require direct Zen built-ins on Linux.
 
-What `-p auto` (the default `wave-launch` passes) **actually enforces** when verified by live write probes:
+What `-p auto` (the default for both bare runners and `wave-launch`) **actually enforces** when verified by live write probes (`2026-12-25`):
 
 | engine | `-p auto` in practice | safe for untrusted review lanes? |
 |---|---|---|
@@ -86,7 +94,7 @@ What `-p auto` (the default `wave-launch` passes) **actually enforces** when ver
 | `opencode` | maps to `--auto` — approves everything | **no** |
 | `capy` | `-p` ignored entirely — full disk access on paired dock | **no** — never, regardless of flags |
 
-For read-only lanes outside `codex`/`devin`, pass `-p read-only` explicitly. Treat every `capy` lane as write-capable and choose its worktree accordingly.
+All 7 engines **fail closed** on unknown `-p` values (e.g., `-p read-olny` hard-errors with the valid list). For read-only lanes outside `codex`/`devin`, pass `-p read-only` explicitly. `capy` explicitly **refuses** `-p read-only`, `-p plan`, and `-p ask` because it ignores `-p` and always writes with full disk access — pass `-p auto` or `-p dangerous` to acknowledge write capability.
 
 ## 4. Core orchestration rules
 

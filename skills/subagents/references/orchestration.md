@@ -37,9 +37,17 @@ Put every brief in a file (`-f` / `--brief`) and include:
    - **Write lanes**: name the exact report path (`/tmp/subagent-<tag>.report.md`).
    - **Answer-in-text lanes** (`-p read-only`, `codex`/`devin` `-p auto`, or review-shaped `capy` runs): ask for the full report as the final assistant message and name *no* report file — a rejected write can terminate a headless turn (notably on `opencode`) before the final answer is produced. `wave-launch` saves the final text to the report path (`report_source=final-answer`).
 
-### Wake-up & completion criteria
+### Wake-up, stall detection & completion criteria
 
-After launching a wave, wait on the `.done` sentinel files using a background shell loop (polling every 30–60 s with a hard cap) or your orchestrator harness's background watcher. One watcher per wave is enough.
+After launching a wave, supervise lanes using `scripts/wave-launch --wait-any` / `--wait-all` (or `scripts/wave-status` directly):
+
+```bash
+scripts/wave-launch --wait-any lane-a lane-b --stall-minutes 10
+scripts/wave-launch --wait-all lane-a lane-b --json
+scripts/wave-status --stall-minutes 10          # one line per lane: running/done/stalled/quota_refused
+```
+
+`wave-status` is strictly read-only: if a running lane shows no log or export growth for `--stall-minutes` (default `10`), it flags `stalled=yes` (`state=stalled`) and **never auto-kills or writes `.cancel`**. Cancel-file escalation remains an explicit operator decision.
 
 A worker is complete **only when all four hold**:
 1. The sentinel reports `rc=0`.
@@ -86,6 +94,7 @@ Choose lanes from live data, never stale memory:
 
 ```bash
 python3 scripts/quota-summary.py --refresh --json
+python3 scripts/quota-summary.py --recommend --size medium [--require read-only|write] [--proprietary] [--json]
 scripts/<engine>-runner.sh models
 ```
 

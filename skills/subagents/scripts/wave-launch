@@ -11,6 +11,9 @@
 #     [--telemetry | --no-telemetry] \
 #     [--role reviewer] [--task-category audit] [--complexity medium] \
 #     [--context "publication-safe one-liner"]
+#   wave-launch --wait-any <tag...> [--stall-minutes N] [--poll-interval SEC] [--json]
+#   wave-launch --wait-all <tag...> [--stall-minutes N] [--poll-interval SEC] [--json]
+#   wave-launch --status [tag...] [--stall-minutes N] [--json]
 #
 # NOTE: default -p auto is enforced read-only ONLY on codex (devin: effectively,
 # permission prompts auto-reject headless). gemini/junie/opencode write files without
@@ -25,6 +28,19 @@ while [[ -L "$SOURCE" ]]; do
   [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
 done
 SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+
+for arg in "$@"; do
+  case "$arg" in
+    --wait-any|--wait-all|--status)
+      PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)}"
+      if [[ -z "$PYTHON_BIN" ]]; then
+        echo "Error: Python 3.9+ is required for wave-status" >&2
+        exit 1
+      fi
+      exec "$PYTHON_BIN" "$SCRIPT_DIR/wave-status" "$@"
+      ;;
+  esac
+done
 
 ENGINE="" MODEL="" EFFORT="" WT="" TAG="" BRIEF=""
 ROLE="other" CAT="chore" CX="medium" CONTEXT="" PERM="auto"
@@ -68,7 +84,8 @@ if [[ -n "$TIMEOUT" && ! "$TIMEOUT" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 
-RUNNER="$SCRIPT_DIR/${ENGINE}-runner.sh"
+RUNNER_DIR="${SUBAGENTS_RUNNER_DIR:-$SCRIPT_DIR}"
+RUNNER="$RUNNER_DIR/${ENGINE}-runner.sh"
 [[ -x "$RUNNER" ]] || { echo "runner missing or not executable: $RUNNER" >&2; exit 2; }
 
 # Resolve optional companion agent-telemetry runner.
@@ -149,11 +166,12 @@ elif [[ -n "$EFFORT" ]]; then
   PASS_EFFORT="$EFFORT"
 fi
 
-TMPDIR_BASE="${TMPDIR:-/tmp}"
-TMPDIR_BASE="${TMPDIR_BASE%/}"
-STAGE="${TMPDIR_BASE}/subagent-${TAG}"
+STAGE_DIR="${SUBAGENTS_STAGE_DIR:-/tmp}"
+STAGE_DIR="${STAGE_DIR%/}"
+mkdir -p "$STAGE_DIR"
+STAGE="${STAGE_DIR}/subagent-${TAG}"
 REPORT="${STAGE}.report.md"
-WAVE_INDEX="${WAVE_INDEX:-${TMPDIR_BASE}/subagent-wave-index.tsv}"
+WAVE_INDEX="${WAVE_INDEX:-${STAGE_DIR}/subagent-wave-index.tsv}"
 
 if [[ "$USE_TELEMETRY" == "1" ]]; then
   RID="$("$SR" begin --provider "$ENGINE" --model "$MODEL" --effort "$RECORDED_EFFORT" \
@@ -301,6 +319,33 @@ if [[ "$DRY" == "1" ]]; then
     echo "NOTE: rid $RID is pending — close it: $SR abandon --id $RID"
   fi
   exit 0
+fi
+
+META_RID="${STAGE}-${RID}.meta.json"
+META_TAG="${STAGE}.meta.json"
+PY_META_BIN="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
+if [[ -n "$PY_META_BIN" ]]; then
+  "$PY_META_BIN" -I -c '
+import json, sys, time
+meta = {
+    "rid": sys.argv[1],
+    "tag": sys.argv[2],
+    "engine": sys.argv[3],
+    "model": sys.argv[4],
+    "effort": sys.argv[5],
+    "permission": sys.argv[6],
+    "worktree": sys.argv[7],
+    "startedAtUnix": time.time(),
+    "export": sys.argv[8],
+    "report": sys.argv[9],
+    "log": sys.argv[10],
+    "done": sys.argv[11],
+}
+payload = json.dumps(meta, indent=2) + "\n"
+for target in (sys.argv[12], sys.argv[13]):
+    with open(target, "w", encoding="utf-8") as f:
+        f.write(payload)
+' "$RID" "$TAG" "$ENGINE" "$MODEL" "$RECORDED_EFFORT" "$PERM" "$WT" "$EXPORT" "$REPORT" "$LOG" "$DONE" "$META_RID" "$META_TAG"
 fi
 
 # Detach stdio so callers piping stdout (e.g. | tail) do not block until the worker ends.

@@ -41,6 +41,7 @@ PERMISSION_MAP: Dict[str, Tuple[bool, str]] = {
     "yolo": (True, "bypass"),
     "agent-full-access": (True, "bypass"),
     "accept-edits": (False, "accept-edits"),
+    "workspace-write": (False, "accept-edits"),
     "code": (False, "accept-edits"),
     "edit": (False, "accept-edits"),
     "smart": (True, "auto"),
@@ -50,6 +51,14 @@ PERMISSION_MAP: Dict[str, Tuple[bool, str]] = {
     "read-only": (False, "read-only"),
     "readonly": (False, "read-only"),
 }
+
+
+def resolve_permission_mode(raw: str) -> Tuple[bool, str]:
+    key = (raw or DEFAULT_PERM).strip().lower()
+    if key not in PERMISSION_MAP:
+        valid = ", ".join(sorted(PERMISSION_MAP))
+        raise JunieAcpError(f"Invalid permission mode '{raw}'. Expected one of: {valid}")
+    return PERMISSION_MAP[key]
 
 
 class JunieAcpError(RuntimeError):
@@ -288,8 +297,8 @@ class JunieAcpClient:
     ) -> None:
         self.junie_bin = junie_bin
         self.cwd = cwd
-        self.perm_mode = perm_mode.lower().strip() or DEFAULT_PERM
-        self.skip_permissions, self.native_mode = PERMISSION_MAP.get(self.perm_mode, (True, "auto"))
+        self.perm_mode = (perm_mode or DEFAULT_PERM).lower().strip()
+        self.skip_permissions, self.native_mode = resolve_permission_mode(self.perm_mode)
         self.verbosity = verbosity
         self.stream_text = stream_text
         self.auth_token = auth_token
@@ -724,7 +733,7 @@ def execute_turn(
         client.cancel_requested.set()
         raise CancelledError(f"Interrupted by signal {signum}")
 
-    _start_cancel_file_watcher(_cancel_file_for(opts.get("export")), lambda: client.cancel_requested.set())
+    disarm_cancel = _start_cancel_file_watcher(_cancel_file_for(export_path), lambda: client.cancel_requested.set())
     prev_int = signal.signal(signal.SIGINT, _on_sig)
     prev_term = signal.signal(signal.SIGTERM, _on_sig)
 
@@ -776,6 +785,7 @@ def execute_turn(
         else:
             exit_code = 1
     finally:
+        disarm_cancel()
         signal.signal(signal.SIGINT, prev_int)
         signal.signal(signal.SIGTERM, prev_term)
         if mode == "ephemeral" and sid:
@@ -814,7 +824,7 @@ def execute_turn(
 def parse_cli(argv: Sequence[str]) -> Tuple[str, Dict[str, Any], List[str]]:
     opts: Dict[str, Any] = {
         "model": os.environ.get("JUNIE_SUBAGENT_MODEL", DEFAULT_MODEL),
-        "effort": os.environ.get("JUNIE_SUBAGENT_EFFORT", ""),
+        "effort": os.environ.get("JUNIE_SUBAGENT_EFFORT") or DEFAULT_EFFORT,
         "perm": os.environ.get("JUNIE_SUBAGENT_PERM", DEFAULT_PERM),
         "tag": "",
         "file": None,
@@ -849,9 +859,9 @@ def parse_cli(argv: Sequence[str]) -> Tuple[str, Dict[str, Any], List[str]]:
             opts["effort"] = next(it, "")
         elif tok.startswith("--effort="):
             opts["effort"] = tok.split("=", 1)[1]
-        elif tok in ("-p", "--permission-mode", "--perm"):
-            opts["perm"] = next(it, DEFAULT_PERM)
-        elif tok.startswith("--permission-mode="):
+        elif tok in ("-p", "--permission", "--permission-mode", "--perm"):
+            opts["perm"] = next(it, "")
+        elif tok.startswith("--permission-mode=") or tok.startswith("--permission="):
             opts["perm"] = tok.split("=", 1)[1]
         elif tok in ("-t", "--tag"):
             opts["tag"] = next(it, "")
@@ -915,6 +925,8 @@ def parse_cli(argv: Sequence[str]) -> Tuple[str, Dict[str, Any], List[str]]:
                     f"Unknown command '{first_tok}' — did you mean '{close[0]}'? "
                     f"(If this is really your prompt, use the explicit subcommand: ephemeral '{first_tok} …')"
                 )
+    if subcmd in ("ephemeral", "new", "continue", "run"):
+        resolve_permission_mode(opts["perm"])
     return subcmd, opts, pos
 
 

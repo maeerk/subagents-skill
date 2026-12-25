@@ -32,7 +32,7 @@ Both Codex modes and cross-engine `devin` aliases are supported:
 | `agent-full-access`, `full-access`, `dangerous`, `bypass` | `danger-full-access` | `never` | `default` | Unrestricted workspace, host, and network access |
 | `workspace-write`, `accept-edits`, `code` | `workspace-write` (`writableRoots: [cwd]`) | `never` | `default` | Edits workspace freely; blocks outside writes & network |
 | `agent`, `auto-review`, `smart` | `workspace-write` (`approvalsReviewer: auto_review`) | `on-request` | `default` | Codex Auto Review subagent evaluates escalations |
-| `read-only`, `ask`, `auto` | `read-only` | `never` | `default` | Read-only exploration; declines write/exec approvals |
+| `read-only`, `readonly`, `ask`, `auto` *(default)* | `read-only` | `never` | `default` | Read-only exploration; declines write/exec approvals (verified `2026-12-25`) |
 | `plan` | `read-only` | `never` | `plan` | Planning collaboration mode without code edits |
 
 ## Daemon vs. In-Process Mode

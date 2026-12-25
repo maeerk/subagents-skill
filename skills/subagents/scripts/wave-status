@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""wave-status — wait-any, wait-all, and stall-flagging supervision for wave-launch lanes.
+
+Read-only supervisor: NEVER kills workers and NEVER writes .cancel files.
+
+Usage:
+  wave-status [tag ...] [--stall-minutes 10] [--json]
+  wave-status --wait-any tag1 tag2 [--poll-interval 1.0] [--stall-minutes 10] [--json]
+  wave-status --wait-all tag1 tag2 [--poll-interval 1.0] [--stall-minutes 10] [--json]
+"""
+import argparse
+import datetime
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import time
+
+
+def default_stage_dir() -> pathlib.Path:
+    override = (os.environ.get("SUBAGENTS_STAGE_DIR") or "").strip()
+    if override:
+        return pathlib.Path(override)
+    if os.name == "posix":
+        return pathlib.Path("/tmp")
+    return pathlib.Path(tempfile.gettempdir())
+
+
+def fmt_elapsed(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        return f"{sec // 60}m{sec % 60:02d}s"
+    return f"{sec // 3600}h{(sec % 3600) // 60:02d}m"
+
+
+def parse_kv_file(path: pathlib.Path) -> dict:
+    data = {}
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "=" in line:
+                key, val = line.split("=", 1)
+                data[key.strip()] = val.strip()
+    except OSError:
+        pass
+    return data
+
+
+def load_index_latest(wave_index: pathlib.Path) -> dict:
+    latest = {}
+    if not wave_index.is_file():
+        return latest
+    try:
+        for line in wave_index.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            rid, tag, done_path = parts[0].strip(), parts[1].strip(), parts[2].strip()
+            wt = parts[3].strip() if len(parts) >= 4 else ""
+            if tag:
+                latest[tag] = {
+                    "rid": rid,
+                    "tag": tag,
+                    "done": done_path,
+                    "worktree": wt,
+                }
+    except OSError:
+        pass
+    return latest
+
+
+def resolve_tags(requested, stage_dir: pathlib.Path, wave_index: pathlib.Path):
+    if requested:
+        return list(dict.fromkeys(requested))
+    found = {}
+    for tag in load_index_latest(wave_index):
+        found[tag] = True
+    if stage_dir.is_dir():
+        for meta_file in sorted(stage_dir.glob("subagent-*.meta.json")):
+            name = meta_file.name
+            if not name.startswith("subagent-") or not name.endswith(".meta.json"):
+                continue
+            stem = name[len("subagent-") : -len(".meta.json")]
+            if "-r-" in stem:
+                continue
+            found[stem] = True
+    return sorted(found.keys())
+
+
+def load_lane_meta(tag: str, stage_dir: pathlib.Path, index_map: dict) -> dict:
+    meta_path = stage_dir / f"subagent-{tag}.meta.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                meta.setdefault("tag", tag)
+                return meta
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    entry = index_map.get(tag)
+    if entry:
+        done_path = pathlib.Path(entry["done"])
+        prefix = str(done_path)[:-5] if str(done_path).endswith(".done") else str(stage_dir / f"subagent-{tag}-{entry['rid']}")
+        return {
+            "rid": entry["rid"],
+            "tag": tag,
+            "engine": "unknown",
+            "model": "unknown",
+            "worktree": entry.get("worktree", ""),
+            "startedAtUnix": None,
+            "done": str(done_path),
+            "export": f"{prefix}.export.json",
+            "log": f"{prefix}.runner.log",
+            "report": str(stage_dir / f"subagent-{tag}.report.md"),
+        }
+
+    # Fallback: locate newest per-rid .meta.json or .done for this tag.
+    done_candidates = sorted(
+        stage_dir.glob(f"subagent-{tag}-*.done"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if done_candidates:
+        done_path = done_candidates[0]
+        prefix = str(done_path)[:-5]
+        return {
+            "rid": "",
+            "tag": tag,
+            "engine": "unknown",
+            "model": "unknown",
+            "startedAtUnix": None,
+            "done": str(done_path),
+            "export": f"{prefix}.export.json",
+            "log": f"{prefix}.runner.log",
+            "report": str(stage_dir / f"subagent-{tag}.report.md"),
+        }
+
+    return {
+        "rid": "",
+        "tag": tag,
+        "engine": "unknown",
+        "model": "unknown",
+        "startedAtUnix": None,
+        "done": str(stage_dir / f"subagent-{tag}.done"),
+        "export": "",
+        "log": "",
+        "report": str(stage_dir / f"subagent-{tag}.report.md"),
+    }
+
+
+def _file_stat(path_str: str):
+    if not path_str:
+        return None
+    p = pathlib.Path(path_str)
+    try:
+        st = p.stat()
+        return st.st_size, st.st_mtime
+    except OSError:
+        return None
+
+
+def inspect_lane(tag: str, stage_dir: pathlib.Path, index_map: dict, stall_minutes: float, now: float, growth_tracker: dict) -> dict:
+    meta = load_lane_meta(tag, stage_dir, index_map)
+    rid = str(meta.get("rid") or "")
+    engine = str(meta.get("engine") or "unknown")
+    model = str(meta.get("model") or "unknown")
+    done_str = str(meta.get("done") or "")
+    export_str = str(meta.get("export") or "")
+    log_str = str(meta.get("log") or "")
+    report_str = str(meta.get("report") or "")
+    started_at = meta.get("startedAtUnix")
+    if isinstance(started_at, (int, float)):
+        started_ts = float(started_at)
+    else:
+        started_ts = None
+
+    done_path = pathlib.Path(done_str) if done_str else None
+    done_exists = bool(done_path and done_path.is_file())
+
+    if done_exists:
+        kv = parse_kv_file(done_path)
+        rid = kv.get("rid") or rid
+        rc = kv.get("rc")
+        closeout = kv.get("closeout")
+        quota_refused = kv.get("quota_refused") == "yes" or rc == "75"
+        timeout_hit = kv.get("timeout_hit") == "yes"
+        report_str = kv.get("report") or report_str
+        report_source = kv.get("report_source") or "none"
+        export_str = kv.get("export") or export_str
+        log_str = kv.get("log") or log_str
+        done_stat = _file_stat(str(done_path))
+        end_ts = done_stat[1] if done_stat else now
+        elapsed_s = max(0.0, end_ts - started_ts) if started_ts is not None else 0.0
+        state = "quota_refused" if quota_refused else "done"
+        return {
+            "tag": tag,
+            "rid": rid,
+            "engine": engine,
+            "model": model,
+            "elapsedSeconds": round(elapsed_s, 1),
+            "elapsed": fmt_elapsed(elapsed_s),
+            "state": state,
+            "stalled": False,
+            "rc": int(rc) if (rc is not None and rc.lstrip("-").isdigit()) else rc,
+            "closeout": closeout,
+            "quotaRefused": quota_refused,
+            "timeoutHit": timeout_hit,
+            "report": report_str,
+            "reportSource": report_source,
+            "donePath": str(done_path),
+            "logPath": log_str,
+            "exportPath": export_str,
+        }
+
+    # Running (no .done sentinel yet): evaluate elapsed and stall status strictly read-only.
+    log_stat = _file_stat(log_str)
+    exp_stat = _file_stat(export_str)
+    cur_sizes = (
+        log_stat[0] if log_stat else -1,
+        exp_stat[0] if exp_stat else -1,
+    )
+    growth_candidates = []
+    if started_ts is not None:
+        growth_candidates.append(started_ts)
+    if log_stat and log_stat[0] > 0:
+        growth_candidates.append(log_stat[1])
+    if exp_stat and exp_stat[0] > 0:
+        growth_candidates.append(exp_stat[1])
+
+    prev = growth_tracker.get(tag)
+    if prev is not None and cur_sizes != prev["sizes"]:
+        growth_candidates.append(now)
+    elif prev is not None and cur_sizes == prev["sizes"]:
+        growth_candidates.append(prev["lastGrowthTs"])
+
+    last_growth_ts = max(growth_candidates) if growth_candidates else now
+    growth_tracker[tag] = {"sizes": cur_sizes, "lastGrowthTs": last_growth_ts}
+
+    elapsed_s = max(0.0, now - started_ts) if started_ts is not None else 0.0
+    idle_s = max(0.0, now - last_growth_ts)
+    is_stalled = idle_s >= (stall_minutes * 60.0)
+    return {
+        "tag": tag,
+        "rid": rid,
+        "engine": engine,
+        "model": model,
+        "elapsedSeconds": round(elapsed_s, 1),
+        "elapsed": fmt_elapsed(elapsed_s),
+        "idleSeconds": round(idle_s, 1),
+        "state": "stalled" if is_stalled else "running",
+        "stalled": is_stalled,
+        "rc": None,
+        "closeout": None,
+        "quotaRefused": False,
+        "timeoutHit": False,
+        "report": "",
+        "reportSource": None,
+        "donePath": done_str,
+        "logPath": log_str,
+        "exportPath": export_str,
+    }
+
+
+def format_lane_line(lane: dict) -> str:
+    stalled_str = "yes" if lane["stalled"] else "no"
+    base = (
+        f"tag={lane['tag']} engine={lane['engine']}/{lane['model']} "
+        f"elapsed={lane['elapsed']} state={lane['state']} stalled={stalled_str}"
+    )
+    if lane["state"] in ("done", "quota_refused"):
+        report = lane.get("report") or "-"
+        return f"{base} rc={lane['rc']} report={report}"
+    return base
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Supervise wave-launch lanes (status, wait-any, wait-all, stall flag).")
+    parser.add_argument("tags", nargs="*", help="Lane tags to inspect/wait on (default: all known tags).")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--wait-any", action="store_true", help="Block until the first target lane finishes.")
+    mode_group.add_argument("--wait-all", action="store_true", help="Block until all target lanes finish.")
+    mode_group.add_argument("--status", action="store_true", help="Print current status snapshot (default).")
+    parser.add_argument("--stall-minutes", type=float, default=10.0, help="Idle minutes before flagging stalled=yes (default: 10).")
+    parser.add_argument("--poll-interval", type=float, default=1.0, help="Polling interval in seconds for wait modes (default: 1.0).")
+    parser.add_argument("--stage-dir", default=None, help="Override stage directory (default: SUBAGENTS_STAGE_DIR or /tmp).")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output.")
+    args = parser.parse_args()
+
+    if args.stall_minutes <= 0:
+        print("--stall-minutes must be positive", file=sys.stderr)
+        return 2
+    if args.poll_interval <= 0:
+        print("--poll-interval must be positive", file=sys.stderr)
+        return 2
+
+    stage_dir = pathlib.Path(args.stage_dir) if args.stage_dir else default_stage_dir()
+    wave_index = pathlib.Path(os.environ.get("WAVE_INDEX") or str(stage_dir / "subagent-wave-index.tsv"))
+    mode = "wait-any" if args.wait_any else "wait-all" if args.wait_all else "status"
+
+    tags = resolve_tags(args.tags, stage_dir, wave_index)
+    if mode in ("wait-any", "wait-all") and not tags:
+        print("no lanes found to wait on (pass lane tags or launch a wave first)", file=sys.stderr)
+        return 2
+
+    growth_tracker = {}
+    finished_tag = None
+    while True:
+        now = time.time()
+        index_map = load_index_latest(wave_index)
+        lanes = [inspect_lane(t, stage_dir, index_map, args.stall_minutes, now, growth_tracker) for t in tags]
+        done_lanes = [l for l in lanes if l["state"] in ("done", "quota_refused")]
+
+        if mode == "status":
+            break
+        if mode == "wait-any" and done_lanes:
+            finished_tag = done_lanes[0]["tag"]
+            lanes = [done_lanes[0]]
+            break
+        if mode == "wait-all" and len(done_lanes) == len(lanes):
+            break
+        time.sleep(args.poll_interval)
+
+    generated_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if args.json:
+        print(json.dumps({
+            "generatedAt": generated_at,
+            "mode": mode,
+            "stallMinutes": args.stall_minutes,
+            "finishedTag": finished_tag,
+            "lanes": lanes,
+        }, indent=2))
+        return 0
+
+    for lane in lanes:
+        print(format_lane_line(lane))
+    if not lanes:
+        print("no active or completed lanes found")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

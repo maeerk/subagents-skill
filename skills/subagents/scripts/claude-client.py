@@ -1329,12 +1329,12 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any], list[str]]:
         elif arg.startswith("--effort=") or arg.startswith("--reasoning-effort="):
             opts["effort"] = _parse_effort(arg.split("=", 1)[1])
             opts["effort_explicit"] = True
-        elif arg in ("-p", "--permission-mode"):
+        elif arg in ("-p", "--permission", "--permission-mode"):
             i += 1
             if i >= len(rest):
                 raise ClaudeClientError(f"{arg} requires a permission mode.")
             opts["permission_mode"] = rest[i]
-        elif arg.startswith("--permission-mode="):
+        elif arg.startswith("--permission-mode=") or arg.startswith("--permission="):
             opts["permission_mode"] = arg.split("=", 1)[1]
         elif arg in ("-t", "--tag"):
             i += 1

@@ -28,6 +28,74 @@ ENGINES = {
     "opencode": ("opencode-client.py", False),
 }
 
+# Verified -p auto write-probe matrix (2026-12-25) & routing defaults.
+JUNIE_LITE_PROMO_DEADLINE = datetime.date(2026, 12, 31)
+LANE_CAPABILITIES = {
+    "devin": {
+        "kind": "free",
+        "proprietarySafe": True,
+        "autoWrites": False,
+        "supportsReadOnly": True,
+        "models": {"small": "swe-2-1-high", "medium": "swe-2-1-high", "large": "swe-2-1-max"},
+    },
+    "junie": {
+        "kind": "free",
+        "proprietarySafe": True,
+        "autoWrites": True,
+        "supportsReadOnly": True,
+        "models": {"small": "junie-lite", "medium": "junie-lite", "large": "junie-lite"},
+    },
+    "capy": {
+        "kind": "free",
+        "proprietarySafe": False,
+        "autoWrites": True,
+        "supportsReadOnly": False,
+        "models": {"small": "particle/particle-1", "medium": "particle/particle-1", "large": "particle/particle-1"},
+    },
+    "opencode": {
+        "kind": "free",
+        "proprietarySafe": False,
+        "autoWrites": True,
+        "supportsReadOnly": True,
+        "models": {
+            "small": "opencode/deepseek-v4.1-flash-free",
+            "medium": "opencode/deepseek-v4.1-flash-free",
+            "large": "opencode/deepseek-v4.1-flash-free",
+        },
+    },
+    "claude": {
+        "kind": "subscription",
+        "proprietarySafe": True,
+        "autoWrites": True,
+        "supportsReadOnly": True,
+        "models": {"small": "haiku", "medium": "sonnet", "large": "sonnet"},
+    },
+    "codex": {
+        "kind": "subscription",
+        "proprietarySafe": True,
+        "autoWrites": False,
+        "supportsReadOnly": True,
+        "models": {"small": "gpt-6-luna", "medium": "gpt-6-luna", "large": "gpt-6-luna"},
+    },
+    "gemini": {
+        "kind": "subscription",
+        "proprietarySafe": True,
+        "autoWrites": True,
+        "supportsReadOnly": True,
+        "models": {
+            "small": "gemini-4-hydrogen-medium",
+            "medium": "gemini-4-hydrogen-medium",
+            "large": "gemini-4-hydrogen-high",
+        },
+    },
+}
+SIZE_FREE_ORDER = {
+    "small": {"devin": 0, "junie": 1, "capy": 2, "opencode": 3},
+    "medium": {"devin": 0, "junie": 1, "capy": 2, "opencode": 3},
+    "large": {"devin": 0, "capy": 1, "junie": 2, "opencode": 3},
+}
+SIZE_HEADROOM_MIN = {"small": 1.0, "medium": 4.0, "large": 15.0}
+
 DAY = 86400.0
 SHORT_NAMES = {"five_hour", "5h", "daily", "day", "hourly"}
 LONG_NAMES = {"weekly", "seven_day", "7d", "monthly", "primary", "30d", "thirty_day"}
@@ -140,6 +208,8 @@ def probe_engine(script_dir, engine, refresh, timeout):
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -199,6 +269,311 @@ def engine_status_note(engine, payload):
     return "; ".join(parts)
 
 
+def _parse_as_of_date(as_of):
+    if isinstance(as_of, datetime.date):
+        return as_of
+    if not as_of:
+        return datetime.datetime.now(datetime.timezone.utc).date()
+    return datetime.date.fromisoformat(str(as_of))
+
+
+def _recommended_permission(cap, require):
+    if require == "read-only":
+        return "auto" if not cap["autoWrites"] else "read-only"
+    if require == "write":
+        return "accept-edits" if not cap["autoWrites"] else "auto"
+    return "auto"
+
+
+def _perm_suffix(cap, require):
+    if require == "read-only" and cap["autoWrites"]:
+        return "; pass -p read-only (-p auto writes)"
+    if require == "write" and not cap["autoWrites"]:
+        return "; pass -p accept-edits (-p auto is read-only)"
+    return ""
+
+
+def recommend_lanes(ordered, windows_out, *, size="medium", require=None, proprietary=False, as_of=None):
+    """Rank subagent lanes using live quota payloads and verified safety constraints."""
+    as_of_date = _parse_as_of_date(as_of)
+    by_engine = {}
+    for row in windows_out:
+        by_engine.setdefault(row["provider"], []).append(row)
+
+    free_items = []
+    sub_items = []
+    unknown_items = []
+    excluded = []
+
+    for eng, payload in ordered.items():
+        cap = LANE_CAPABILITIES.get(eng)
+        if not cap:
+            continue
+        if require == "read-only" and not cap["supportsReadOnly"]:
+            excluded.append({
+                "provider": eng,
+                "reason": f"excluded: {eng} ignores -p and always has full disk access on paired dock",
+            })
+            continue
+        if proprietary and not cap["proprietarySafe"]:
+            note = (
+                "cloud control plane is not for proprietary code"
+                if eng == "capy"
+                else "free Zen/BYOK routes may retain/train on prompts"
+            )
+            excluded.append({"provider": eng, "reason": f"excluded: {eng} {note}"})
+            continue
+
+        model = cap["models"][size]
+        perm = _recommended_permission(cap, require)
+        perm_note = _perm_suffix(cap, require)
+        rows = by_engine.get(eng, [])
+        avail = bool(payload.get("available"))
+        detail = short_reason(payload.get("reason") or payload.get("error") or payload.get("note") or "probe failed", 52)
+
+        rem_vals = [float(r["remainingPercent"]) for r in rows if isinstance(r.get("remainingPercent"), (int, float))]
+        min_rem = min(rem_vals) if rem_vals else None
+        long_budgets = [
+            float(r["dailyBudgetPercent"])
+            for r in rows
+            if r.get("windowClass") == "long" and isinstance(r.get("dailyBudgetPercent"), (int, float))
+        ]
+        daily_budget = min(long_budgets) if long_budgets else None
+
+        if min_rem is not None and min_rem <= 0:
+            excluded.append({
+                "provider": eng,
+                "reason": f"excluded: {eng} quota window exhausted (0% left)",
+            })
+            continue
+
+        if cap["kind"] == "free":
+            if eng == "junie":
+                if as_of_date > JUNIE_LITE_PROMO_DEADLINE:
+                    unknown_items.append({
+                        "_sort": (1, eng),
+                        "provider": eng,
+                        "model": model,
+                        "tier": "unknown",
+                        "recommendedPermission": perm,
+                        "headroomPercent": None,
+                        "quotaKnown": False,
+                        "reason": f"quota unknown — junie-lite free promo deadline {JUNIE_LITE_PROMO_DEADLINE.isoformat()} passed; recheck billing{perm_note}",
+                    })
+                elif avail:
+                    free_items.append({
+                        "_sort": (
+                            0 if (require == "read-only" and not cap["autoWrites"]) else 1,
+                            SIZE_FREE_ORDER[size][eng],
+                            eng,
+                        ),
+                        "provider": eng,
+                        "model": model,
+                        "tier": "free",
+                        "recommendedPermission": perm,
+                        "headroomPercent": None,
+                        "quotaKnown": True,
+                        "reason": f"free junie-lite lane (promo deadline {JUNIE_LITE_PROMO_DEADLINE.isoformat()} until rechecked){perm_note}",
+                    })
+                else:
+                    unknown_items.append({
+                        "_sort": (1, eng),
+                        "provider": eng,
+                        "model": model,
+                        "tier": "unknown",
+                        "recommendedPermission": perm,
+                        "headroomPercent": None,
+                        "quotaKnown": False,
+                        "reason": f"quota unknown ({detail}){perm_note}",
+                    })
+                continue
+
+            if eng == "opencode":
+                byok = payload.get("byokFreeRoutes") or []
+                zen_ok = bool(payload.get("zenAvailable"))
+                if payload.get("limitReached") and not byok:
+                    excluded.append({
+                        "provider": eng,
+                        "reason": "excluded: opencode Zen free cap reached and no free BYOK routes configured",
+                    })
+                    continue
+                if avail and (zen_ok or byok):
+                    if zen_ok:
+                        route_desc = "free Zen rotating model"
+                    else:
+                        model = "freeai/auto/coding:free" if "freeai" in byok else f"{byok[0]}/auto"
+                        route_desc = f"Zen capped; free BYOK fallback ({','.join(str(x) for x in byok)})"
+                    if size == "large":
+                        route_desc += " — best for small/triage slices"
+                    free_items.append({
+                        "_sort": (
+                            0 if (require == "read-only" and not cap["autoWrites"]) else 1,
+                            SIZE_FREE_ORDER[size][eng],
+                            eng,
+                        ),
+                        "provider": eng,
+                        "model": model,
+                        "tier": "free",
+                        "recommendedPermission": perm,
+                        "headroomPercent": None,
+                        "quotaKnown": True,
+                        "reason": f"{route_desc}{perm_note}",
+                    })
+                else:
+                    unknown_items.append({
+                        "_sort": (1, eng),
+                        "provider": eng,
+                        "model": model,
+                        "tier": "unknown",
+                        "recommendedPermission": perm,
+                        "headroomPercent": None,
+                        "quotaKnown": False,
+                        "reason": f"quota unknown ({detail}){perm_note}",
+                    })
+                continue
+
+            if eng == "devin":
+                if avail:
+                    hr = f", {min_rem:.0f}% min window left" if min_rem is not None else ""
+                    free_items.append({
+                        "_sort": (
+                            0 if (require == "read-only" and not cap["autoWrites"]) else 1,
+                            SIZE_FREE_ORDER[size][eng],
+                            eng,
+                        ),
+                        "provider": eng,
+                        "model": model,
+                        "tier": "free",
+                        "recommendedPermission": perm,
+                        "headroomPercent": round(min_rem, 1) if min_rem is not None else None,
+                        "quotaKnown": True,
+                        "reason": f"free swe lane{hr}; cap swe-2-1-max at 1 concurrent lane (hidden -32010 throttle){perm_note}",
+                    })
+                else:
+                    unknown_items.append({
+                        "_sort": (1, eng),
+                        "provider": eng,
+                        "model": model,
+                        "tier": "unknown",
+                        "recommendedPermission": perm,
+                        "headroomPercent": None,
+                        "quotaKnown": False,
+                        "reason": f"quota unknown ({detail}){perm_note}",
+                    })
+                continue
+
+            if eng == "capy":
+                if avail:
+                    credits = payload.get("credits")
+                    bal = f", credits={credits['balance']}" if isinstance(credits, dict) and credits.get("balance") is not None else ""
+                    free_items.append({
+                        "_sort": (
+                            0 if (require == "read-only" and not cap["autoWrites"]) else 1,
+                            SIZE_FREE_ORDER[size][eng],
+                            eng,
+                        ),
+                        "provider": eng,
+                        "model": model,
+                        "tier": "free",
+                        "recommendedPermission": perm,
+                        "headroomPercent": None,
+                        "quotaKnown": True,
+                        "reason": f"free 1M-ctx non-windowed cloud lane (non-sensitive, write-capable only{bal})",
+                    })
+                else:
+                    unknown_items.append({
+                        "_sort": (1, eng),
+                        "provider": eng,
+                        "model": model,
+                        "tier": "unknown",
+                        "recommendedPermission": perm,
+                        "headroomPercent": None,
+                        "quotaKnown": False,
+                        "reason": f"quota unknown ({detail})",
+                    })
+                continue
+
+        # Subscription lanes (claude, codex, gemini)
+        if avail and min_rem is not None:
+            notes = [f"subscription, {min_rem:.0f}% min window left"]
+            if daily_budget is not None:
+                notes.append(f"{daily_budget:.1f}%/d budget")
+            if min_rem < SIZE_HEADROOM_MIN[size]:
+                notes.append(f"tight headroom for {size}")
+            elif min_rem < 25.0:
+                notes.append("below 25% reserve")
+            sub_items.append({
+                "_sort": (
+                    -min_rem,
+                    -(daily_budget if daily_budget is not None else 0.0),
+                    0 if (require == "read-only" and not cap["autoWrites"]) else 1,
+                    eng,
+                ),
+                "provider": eng,
+                "model": model,
+                "tier": "subscription",
+                "recommendedPermission": perm,
+                "headroomPercent": round(min_rem, 1),
+                "quotaKnown": True,
+                "reason": ", ".join(notes) + perm_note,
+            })
+        else:
+            why = detail if not avail else "no quota windows reported"
+            unknown_items.append({
+                "_sort": (1, eng),
+                "provider": eng,
+                "model": model,
+                "tier": "unknown",
+                "recommendedPermission": perm,
+                "headroomPercent": None,
+                "quotaKnown": False,
+                "reason": f"quota unknown ({why}){perm_note}",
+            })
+
+    free_items.sort(key=lambda x: x["_sort"])
+    sub_items.sort(key=lambda x: x["_sort"])
+    unknown_items.sort(key=lambda x: x["_sort"])
+
+    recommendations = []
+    for rank, item in enumerate(free_items + sub_items + unknown_items, 1):
+        clean = {k: v for k, v in item.items() if k != "_sort"}
+        clean["rank"] = rank
+        recommendations.append(clean)
+
+    return {
+        "query": {
+            "size": size,
+            "require": require,
+            "proprietary": bool(proprietary),
+            "asOf": as_of_date.isoformat(),
+        },
+        "recommendations": recommendations,
+        "excluded": excluded,
+    }
+
+
+def print_recommendations(rec_data):
+    q = rec_data["query"]
+    flags = [f"size={q['size']}"]
+    if q.get("require"):
+        flags.append(f"require={q['require']}")
+    if q.get("proprietary"):
+        flags.append("proprietary=yes")
+    flags.append(f"asOf={q['asOf']}")
+    print(f"Recommended lanes ({', '.join(flags)}):")
+    print(f"{'#':<3} {'lane (model)':<38} {'-p':<13} {'tier':<13} {'reason'}")
+    print("-" * 108)
+    for r in rec_data["recommendations"]:
+        lane = f"{r['provider']} ({r['model']})"
+        print(f"{r['rank']:<3} {lane:<38} {r['recommendedPermission']:<13} {r['tier']:<13} {r['reason']}")
+    if not rec_data["recommendations"]:
+        print("(no eligible lanes matched filters)")
+    if rec_data["excluded"]:
+        print("\nExcluded:")
+        for ex in rec_data["excluded"]:
+            print(f"  - {ex['provider']}: {ex['reason']}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Standalone cross-engine quota summary.")
     parser.add_argument(
@@ -213,6 +588,11 @@ def main():
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     parser.add_argument("--timeout", type=int, default=25, help="Per-engine probe timeout in seconds (default: 25).")
+    parser.add_argument("--recommend", action="store_true", help="Rank lanes with routing reasons instead of only listing quotas.")
+    parser.add_argument("--size", choices=["small", "medium", "large"], default="medium", help="Task size class for --recommend (default: medium).")
+    parser.add_argument("--require", choices=["read-only", "write"], default=None, help="Capability requirement filter for --recommend.")
+    parser.add_argument("--proprietary", action="store_true", help="Exclude non-confidential cloud/external free lanes (capy, opencode).")
+    parser.add_argument("--as-of", default=None, help="Override UTC date (YYYY-MM-DD) for deterministic promo-deadline checks.")
     args = parser.parse_args()
 
     selected = [e.strip().lower() for e in args.engines.split(",") if e.strip()]
@@ -256,8 +636,30 @@ def main():
                 "pace": pc["pace"] if pc else None,
             })
 
+    rec_data = None
+    if args.recommend:
+        try:
+            rec_data = recommend_lanes(
+                ordered,
+                windows_out,
+                size=args.size,
+                require=args.require,
+                proprietary=args.proprietary,
+                as_of=args.as_of,
+            )
+        except ValueError as exc:
+            print(f"invalid --as-of date: {exc} (expected YYYY-MM-DD)", file=sys.stderr)
+            return 2
+
     if args.json:
-        print(json.dumps({"generatedAt": generated_at, "engines": ordered, "windows": windows_out}, indent=2))
+        payload = {"generatedAt": generated_at, "engines": ordered, "windows": windows_out}
+        if rec_data is not None:
+            payload.update(rec_data)
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if rec_data is not None:
+        print_recommendations(rec_data)
         return 0
 
     print(f"{'provider':<10} {'window':<22} {'left':<8} {'resets in':<10} {'per day':<9} {'pace':<10} {'status/notes'}")

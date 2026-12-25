@@ -13,6 +13,25 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+$ScriptPath = $MyInvocation.MyCommand.Path
+$Item = Get-Item -LiteralPath $ScriptPath -ErrorAction SilentlyContinue
+if ($Item -and $Item.LinkType -and $Item.Target) {
+  $Target = if ($Item.Target -is [array]) { $Item.Target[0] } else { $Item.Target }
+  if (-not [System.IO.Path]::IsPathRooted($Target)) {
+    $Target = Join-Path (Split-Path -Parent $ScriptPath) $Target
+  }
+  $ScriptPath = (Resolve-Path -LiteralPath $Target).Path
+}
+$ScriptDir = Split-Path -Parent $ScriptPath
+
+if ($args -contains "--wait-any" -or $args -contains "--wait-all" -or $args -contains "--status") {
+  $pyexe = (Get-Command python3 -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+  if (-not $pyexe) { $pyexe = (Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source) }
+  if (-not $pyexe) { Write-Error "Python 3.9+ is required for wave-status"; exit 1 }
+  & $pyexe (Join-Path $ScriptDir "wave-status") @args
+  exit $LASTEXITCODE
+}
+
 # Manual arg parsing avoids param() intercepting subagent-style flags.
 $ENGINE=""; $MODEL=""; $EFFORT=""; $WT=""; $TAG=""; $BRIEF=""
 $ROLE="other"; $CAT="chore"; $CX="medium"; $CONTEXT=""; $PERM="auto"
@@ -56,22 +75,14 @@ if (-not (Test-Path -PathType Container $WT)) { Write-Error "worktree missing: $
 if (-not (Test-Path -PathType Leaf $BRIEF)) { Write-Error "brief missing: $BRIEF"; exit 2 }
 if ($TIMEOUT -and ($TIMEOUT -notmatch '^[0-9]+$')) { Write-Error "--timeout must be a positive integer (seconds)"; exit 2 }
 
-$ScriptPath = $MyInvocation.MyCommand.Path
-$Item = Get-Item -LiteralPath $ScriptPath -ErrorAction SilentlyContinue
-if ($Item -and $Item.LinkType -and $Item.Target) {
-  $Target = if ($Item.Target -is [array]) { $Item.Target[0] } else { $Item.Target }
-  if (-not [System.IO.Path]::IsPathRooted($Target)) {
-    $Target = Join-Path (Split-Path -Parent $ScriptPath) $Target
-  }
-  $ScriptPath = (Resolve-Path -LiteralPath $Target).Path
-}
-$ScriptDir = Split-Path -Parent $ScriptPath
-$RUNNER = Join-Path $ScriptDir "$ENGINE-runner.ps1"
+$RunnerDir = if ($env:SUBAGENTS_RUNNER_DIR) { $env:SUBAGENTS_RUNNER_DIR } else { $ScriptDir }
+$RUNNER = Join-Path $RunnerDir "$ENGINE-runner.ps1"
 if (-not (Test-Path $RUNNER)) { Write-Error "runner missing: $RUNNER"; exit 2 }
 
 $IsWin = $env:OS -eq "Windows_NT" -or [System.IO.Path]::DirectorySeparatorChar -eq '\'
 $HOME_DIR = if ($IsWin) { $env:USERPROFILE } else { $env:HOME }
-$TMP = [System.IO.Path]::GetTempPath().TrimEnd('\','/')
+$TMP = if ($env:SUBAGENTS_STAGE_DIR) { $env:SUBAGENTS_STAGE_DIR.TrimEnd('\','/') } else { [System.IO.Path]::GetTempPath().TrimEnd('\','/') }
+if (-not (Test-Path -PathType Container $TMP)) { New-Item -ItemType Directory -Force -Path $TMP | Out-Null }
 
 function Find-TelemetryRunner {
   if ($env:AGENT_TELEMETRY_RUNNER -and (Test-Path -PathType Leaf $env:AGENT_TELEMETRY_RUNNER)) {
@@ -240,6 +251,10 @@ if (`$wdog) {
   Stop-Job `$wdog -ErrorAction SilentlyContinue
   Remove-Job `$wdog -Force -ErrorAction SilentlyContinue
 }
+if (Test-Path "`$LOG.err") {
+  Get-Content -LiteralPath "`$LOG.err" -Raw -ErrorAction SilentlyContinue | Add-Content -LiteralPath `$LOG -Encoding utf8
+  Remove-Item -Force -ErrorAction SilentlyContinue "`$LOG.err"
+}
 
 `$report_source = 'none'
 if ((Test-Path `$REPORT) -and (Get-Item `$REPORT).Length -gt 0) {
@@ -302,6 +317,24 @@ if ($DRY) {
   }
   exit 0
 }
+
+$metaObj = [ordered]@{
+  rid           = $RID
+  tag           = $TAG
+  engine        = $ENGINE
+  model         = $MODEL
+  effort        = $RECORDED_EFFORT
+  permission    = $PERM
+  worktree      = $WT
+  startedAtUnix = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0
+  export        = $EXPORT
+  report        = $REPORT
+  log           = $LOG
+  done          = $DONE
+}
+$metaJson = $metaObj | ConvertTo-Json -Depth 4
+Set-Content -Path "$STAGE-$RID.meta.json" -Value $metaJson -Encoding utf8
+Set-Content -Path "$STAGE.meta.json" -Value $metaJson -Encoding utf8
 
 # Detached launch: callers piping our output must not block on the worker.
 $psExeOuter = (Get-Process -Id $PID).Path

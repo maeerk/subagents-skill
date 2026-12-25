@@ -27,6 +27,26 @@ MANAGED_LIST = CACHE_DIR / "managed-sessions.txt"
 QUOTA_EXIT = 75  # EX_TEMPFAIL: refused for quota — telemetry must not score it as a model failure
 QUOTA_RE = re.compile(r"usage limit|FreeUsageLimitError|quota exceeded|insufficient_quota", re.I)
 
+DEFAULT_PERMISSION_MODE = "auto"
+OPENCODE_READONLY_MODES = frozenset({"read-only", "readonly", "plan", "ask"})
+OPENCODE_WRITE_MODES = frozenset({
+    "auto", "smart", "accept-edits", "workspace-write", "code",
+    "dangerous", "bypass", "agent-full-access", "full-access",
+})
+OPENCODE_VALID_MODES = tuple(sorted(OPENCODE_READONLY_MODES | OPENCODE_WRITE_MODES))
+
+
+def resolve_permission_mode(raw: str) -> bool:
+    """Return True if --auto should be passed, False for read-only, else raise ValueError."""
+    key = (raw or DEFAULT_PERMISSION_MODE).strip().lower()
+    if key in OPENCODE_READONLY_MODES:
+        return False
+    if key in OPENCODE_WRITE_MODES:
+        return True
+    raise ValueError(
+        f"Invalid permission mode '{raw}'. Expected one of: {', '.join(OPENCODE_VALID_MODES)}"
+    )
+
 
 def die(msg, code=2):
     print(f"Error: {msg}", file=sys.stderr)
@@ -180,9 +200,9 @@ def run_once(args, text, session_id=None):
     """Execute one headless opencode turn; parse the JSON event stream into the unified shape."""
     model = norm_model(args.model)
     cmd = [OPENCODE, "run", "-m", model, "--format", "json", "--dir", str(pathlib.Path(args.cwd).resolve())]
-    # permission mapping: -p auto/accept-edits/full-access all map to --auto (the only headless-viable
-    # mode for write lanes); -p read-only omits it, so edit/exec approvals can never be granted.
-    if getattr(args, "permission", "auto") != "read-only":
+    # permission mapping: read-only/plan/ask omit --auto so edit/exec approvals cannot trigger;
+    # write modes map to --auto (the only headless-viable write mode); unknown modes fail closed.
+    if resolve_permission_mode(getattr(args, "permission", DEFAULT_PERMISSION_MODE)):
         cmd.append("--auto")
     effort = getattr(args, "effort", None)
     if effort and effort not in ("none",):
@@ -355,7 +375,15 @@ def exit_on_failure(args, result):
         sys.exit(QUOTA_EXIT if result.get("quotaRefused") else 1)
 
 
+def _check_perm(args):
+    try:
+        resolve_permission_mode(getattr(args, "permission", DEFAULT_PERMISSION_MODE))
+    except ValueError as exc:
+        die(str(exc), 2)
+
+
 def cmd_ephemeral(args):
+    _check_perm(args)
     text = read_brief(args)
     result = run_once(args, text)
     if args.export:
@@ -365,6 +393,7 @@ def cmd_ephemeral(args):
 
 
 def cmd_new(args):
+    _check_perm(args)
     text = read_brief(args)
     cwd = str(pathlib.Path(args.cwd).resolve())
     tag = getattr(args, "tag", None) or "default"
@@ -382,6 +411,7 @@ def cmd_new(args):
 
 
 def cmd_continue(args):
+    _check_perm(args)
     text = read_brief(args)
     cwd = str(pathlib.Path(args.cwd).resolve())
     tag = getattr(args, "tag", None) or "default"
@@ -396,6 +426,7 @@ def cmd_continue(args):
 
 
 def cmd_run(args):
+    _check_perm(args)
     pin = load_pin(str(pathlib.Path(args.cwd).resolve()), getattr(args, "tag", None) or "default")
     if pin:
         cmd_continue(args)
@@ -556,7 +587,7 @@ def main():
         sp.add_argument("-E", "--effort", default=None,
                         choices=["none", "instant", "minimal", "low", "medium", "high", "xhigh", "max"],
                         help="passed to opencode --variant; free models may ignore it. Default unset.")
-        sp.add_argument("-p", "--permission", default="auto")
+        sp.add_argument("-p", "--permission", "--permission-mode", dest="permission", default=DEFAULT_PERMISSION_MODE)
         sp.add_argument("-C", "--cwd", default=os.getcwd())
         sp.add_argument("-f", "--file")
         sp.add_argument("--export")

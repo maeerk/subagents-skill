@@ -41,7 +41,7 @@ except ImportError:  # POSIX
 
 DEFAULT_MODEL = "gpt-6-luna"
 DEFAULT_EFFORT = "medium"
-DEFAULT_PERMISSION_MODE = "agent-full-access"
+DEFAULT_PERMISSION_MODE = "auto"
 
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 EFFORT_VALUE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -63,6 +63,7 @@ PERMISSION_MODE_MAP: dict[str, tuple[str, str, str, str]] = {
     "auto-review": ("workspace-write", "on-request", "auto_review", "default"),
     "smart": ("workspace-write", "on-request", "auto_review", "default"),
     "read-only": ("read-only", "never", "user", "default"),
+    "readonly": ("read-only", "never", "user", "default"),
     "ask": ("read-only", "never", "user", "default"),
     "auto": ("read-only", "never", "user", "default"),
     "plan": ("read-only", "never", "user", "plan"),
@@ -1314,12 +1315,12 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any], list[str]]:
         elif arg.startswith("--effort=") or arg.startswith("--reasoning-effort="):
             opts["effort"] = _parse_effort(arg.split("=", 1)[1])
             opts["effort_explicit"] = True
-        elif arg in ("-p", "--permission-mode"):
+        elif arg in ("-p", "--permission", "--permission-mode"):
             i += 1
             if i >= len(rest):
                 raise CodexClientError(f"{arg} requires a permission mode.")
             opts["permission_mode"] = rest[i]
-        elif arg.startswith("--permission-mode="):
+        elif arg.startswith("--permission-mode=") or arg.startswith("--permission="):
             opts["permission_mode"] = arg.split("=", 1)[1]
         elif arg == "--process-model":
             i += 1

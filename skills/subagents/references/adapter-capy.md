@@ -9,7 +9,7 @@ Transport: capy cloud REST + SSE (`scripts/capy-client.py`, zero dependencies). 
 - workspace mapping: projectless threads run in scratch worktrees at `~/.capy/worktrees/jam_<threadid>`; `linked` mode requires a capy project and is unused. Device agents hold full user fs permissions (verified live) — the client prepends a WORKING DIRECTORY routing header to every brief pointing at the real `-C` worktree, so cwd-local briefs apply unchanged
 - ephemeral = create thread → stream `until=run` → export → archive thread. Persistent = pinned threadId in `~/.cache/capy-subagent/sessions/`, messaged across turns
 - deletion safety: cleanup archives only exact thread ids present in `managed_sessions.list`; threads are never hard-deleted
-- effort maps to capy `reasoningMode` (low→xhigh/max); `-p` is accepted for uniformity but capy device threads run autonomously — permission mediation is capy-side, not prompt-mediated
+- effort maps to capy `reasoningMode` (low→xhigh/max); `-p read-only|readonly|plan|ask|dontAsk` are **explicitly refused** (and unknown `-p` values hard-error) because capy threads always run with full disk access on the paired dock — pass `-p auto` or `-p dangerous` to acknowledge write capability
 - quota: credit-balance metered, not window-percentage. `capy quota` emits the normalized contract (balance in `credits`, monthly window best-effort)
 
 ## Lanes

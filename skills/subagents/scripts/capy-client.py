@@ -34,6 +34,30 @@ CACHE_DIR = pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / 
 MANAGED_LIST = CACHE_DIR.parent / "managed_sessions.list"
 
 
+DEFAULT_PERMISSION_MODE = "auto"
+CAPY_REFUSED_MODES = frozenset({"read-only", "readonly", "plan", "ask", "dontask", "dont-ask"})
+CAPY_ALLOWED_MODES = frozenset({
+    "auto", "smart", "accept-edits", "workspace-write", "code",
+    "dangerous", "bypass", "agent-full-access", "full-access",
+})
+
+
+def resolve_permission_mode(raw: str) -> str:
+    key = (raw or DEFAULT_PERMISSION_MODE).strip().lower()
+    if key in CAPY_REFUSED_MODES:
+        raise ValueError(
+            f"capy ignores -p and writes with full disk access on the paired dock; "
+            f"pass -p auto/dangerous to acknowledge (refused: -p {raw})"
+        )
+    if key not in CAPY_ALLOWED_MODES:
+        raise ValueError(
+            f"Invalid permission mode '{raw}'. Valid modes for capy: "
+            f"{', '.join(sorted(CAPY_ALLOWED_MODES))} "
+            f"(read-only/plan/ask are refused because capy always has full disk access)."
+        )
+    return key
+
+
 def die(msg, rc=1):
     print(f"Error: {msg}", file=sys.stderr)
     sys.exit(rc)
@@ -531,6 +555,14 @@ def make_export(args, thread_id, stream, usage, cost, started, ended):
             dur_ms = int((f(ended) - f(started)) * 1000)
         except Exception:
             pass
+    interrupted = bool(stream.get("interrupted"))
+    outcome = stream.get("outcome")
+    is_error = (
+        interrupted
+        or (outcome not in (None, "settled"))
+        or bool(stream.get("incomplete") or stream.get("needsInput"))
+    )
+    stop_reason = "cancelled" if interrupted else outcome
     return {
         "sessionId": thread_id,
         "model": getattr(args, "model", None),
@@ -539,19 +571,25 @@ def make_export(args, thread_id, stream, usage, cost, started, ended):
         "durationMs": dur_ms,
         "numTurns": stream.get("turns") or None,
         "text": stream.get("reply") or "",
-        "stopReason": stream.get("outcome"),
-        "isError": stream.get("outcome") not in (None, "settled") or bool(stream.get("incomplete") or stream.get("needsInput")),
+        "stopReason": stop_reason,
+        "isError": is_error,
         "costUSD": cost,
         "usage": usage,
         "toolCalls": tool_list,
-        "stopReason": "cancelled" if stream.get("interrupted") else None,
-        "isError": bool(stream.get("interrupted")),
-        "interrupted": bool(stream.get("interrupted")),
+        "interrupted": interrupted,
         "provider_meta": {"transport": "capy-cloud-api", "status": stream.get("threadStatus") or stream.get("status"), "reattaches": stream.get("reattaches", 0), "incomplete": bool(stream.get("incomplete")), "needsInput": bool(stream.get("needsInput"))},
     }
 
 
+def _check_perm(args):
+    try:
+        resolve_permission_mode(getattr(args, "permission", DEFAULT_PERMISSION_MODE))
+    except ValueError as exc:
+        die(str(exc), 2)
+
+
 def cmd_ephemeral(args):
+    _check_perm(args)
     cfg = load_config()
     device = resolve_device(cfg, args.device)
     text = read_brief(args)
@@ -600,6 +638,7 @@ def cmd_ephemeral(args):
 
 
 def cmd_new(args):
+    _check_perm(args)
     cfg = load_config()
     device = resolve_device(cfg, args.device)
     cwd = str(pathlib.Path(args.cwd).resolve())
@@ -634,6 +673,7 @@ def cmd_new(args):
 
 def cmd_run(args):
     """run = unified upsert: continue the cwd+tag pin if it exists, else create it."""
+    _check_perm(args)
     pin = load_pin(str(pathlib.Path(args.cwd).resolve()), getattr(args, "tag", None) or "default")
     if pin:
         cmd_continue(args)
@@ -642,6 +682,7 @@ def cmd_run(args):
 
 
 def cmd_continue(args):
+    _check_perm(args)
     cfg = load_config()
     cwd = str(pathlib.Path(args.cwd).resolve())
     pin = load_pin(cwd, getattr(args, "tag", None) or "default")
@@ -846,7 +887,7 @@ def main():
         sp.add_argument("-m", "--model", default="particle/particle-1")
         sp.add_argument("-E", "--effort", default="high",
                         choices=["none", "instant", "minimal", "low", "medium", "high", "xhigh", "max"])
-        sp.add_argument("-p", "--permission", default="auto")  # accepted for interface uniformity; capy threads run autonomously on device
+        sp.add_argument("-p", "--permission", "--permission-mode", dest="permission", default=DEFAULT_PERMISSION_MODE)
         sp.add_argument("-C", "--cwd", default=os.getcwd())
         sp.add_argument("-f", "--file")
         sp.add_argument("--export")

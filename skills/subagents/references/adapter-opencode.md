@@ -6,7 +6,7 @@
 - models: `opencode/<id>` — zen catalog at ~/.cache/opencode/models.json; **59 zero-cost entries in the stale cache, but only ~11 live ids as of 2026-12-13** — see availability note below (`deepseek-v4.1-flash-free`, `qwen4-max-free` 1M ctx, `kimi-k2.5-free`, `glm-5-free`, `muse-ember-1.1-free`, `hy4-flash-free` zero-retention claim, …). Catalog ROTATES — never hardcode beyond the default; `opencode-client.py models` lists current zero-cost ids
 - default model: `opencode/deepseek-v4.1-flash-free` (positive external benchmark evidence)
 - effort: `-E` passes to `--variant`; free models may ignore it — treat as best-effort hint, honest telemetry caveat
-- permission: `-p read-only` omits `--auto` (edit/exec approvals then impossible = effective read-only); everything else maps to `--auto` — the only headless-viable write mode
+- permission: `-p read-only|readonly|plan|ask` omit `--auto` (edit/exec approvals cannot trigger headless); known write modes (`auto`, `smart`, `accept-edits`, `workspace-write`, `code`, `dangerous`, `bypass`, `agent-full-access`, `full-access`) pass `--auto`; unknown `-p` values hard-error with the valid list (verified `2026-12-25`)
 - telemetry: immediate per-step tokens (input/output/reasoning/cache.read/cache.write) + cost in step_finish — NO lag (contrast capy). cache-vs-input inclusion unverified; adapter assumes additive-input, documented inference
 - privacy: same class as capy free lanes — rotating provider terms, mostly may-train; hy4-flash-free claims zero retention. Nonsensitive mechanical work only
 - verified live 2026-12-12: file read+write execution, exact-reply compliance, 38k tokens for trivial review, $0.00, ~16-40s wall

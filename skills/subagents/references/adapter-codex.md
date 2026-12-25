@@ -5,7 +5,7 @@ Transport: `codex app-server` JSON-RPC 2.0 (`scripts/codex-client.py`). Models: 
 ## Specifics
 - auth: `~/.codex` subscription zero-config; `CODEX_API_KEY`/`OPENAI_API_KEY` fallback
 - effort validated live (`low|medium|high|xhigh|max`; some models expose `ultra` — skip)
-- permission: `agent-full-access` (danger-full-access+never) default; `workspace-write|agent|read-only|plan`
+- permission: `auto` (read-only sandbox, enforced — verified `2026-12-25`) default; `workspace-write|accept-edits|agent|read-only|readonly|plan|agent-full-access|bypass`; unknown `-p` values hard-error
 - ephemeral = `ephemeral:true` zero-disk thread; SIGINT sends `turn/interrupt`
 - deletion: `thread/delete` permanent, `codex delete --force` fallback
 - `--process-model in-process|daemon` — daemon shares the warm background server

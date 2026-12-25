@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Shell syntax & executable check
+        run: |
+          for f in skills/subagents/scripts/*.sh skills/subagents/scripts/wave-launch; do
+            bash -n "$f"
+            test -x "$f"
+          done
+          test -x skills/subagents/scripts/quota-summary.py
+          test -x skills/subagents/scripts/wave-status
+      - name: Run unit & fixture tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B -m unittest discover -s tests -v

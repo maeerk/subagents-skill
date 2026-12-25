@@ -27,7 +27,7 @@ Transport: local subprocess — `opencode run` spawns the agent runtime, emits a
 
 ## Contract quirks (verified live 2026-12-12)
 - no login needed for zero-cost models; paid models need provider keys the lane never uses
-- headless without `--auto`: edit/exec permission requests can never resolve — `-p read-only` exploits this as the effective read-only mode
+- headless without `--auto`: edit/exec permission requests can never resolve — `-p read-only|readonly|plan|ask` omit `--auto` as the effective read-only modes; unknown `-p` values hard-error (verified `2026-12-25`)
 - macOS has no GNU `timeout` — enforce deadlines in the client, never in shell wrappers
 - token semantics: cache.read/write are separate buckets; whether input includes cache reads is unverified — adapter assumes additive (input = fresh metered share), documented inference
 
