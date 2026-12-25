@@ -1,3 +1,5 @@
 {
-  "name": "subagents"
+  "name": "subagents",
+  "homepage": "https://github.com/maeerk/subagents-skill",
+  "repository": "https://github.com/maeerk/subagents-skill"
 }

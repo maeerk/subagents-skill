@@ -56,7 +56,16 @@ if (-not (Test-Path -PathType Container $WT)) { Write-Error "worktree missing: $
 if (-not (Test-Path -PathType Leaf $BRIEF)) { Write-Error "brief missing: $BRIEF"; exit 2 }
 if ($TIMEOUT -and ($TIMEOUT -notmatch '^[0-9]+$')) { Write-Error "--timeout must be a positive integer (seconds)"; exit 2 }
 
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ScriptPath = $MyInvocation.MyCommand.Path
+$Item = Get-Item -LiteralPath $ScriptPath -ErrorAction SilentlyContinue
+if ($Item -and $Item.LinkType -and $Item.Target) {
+  $Target = if ($Item.Target -is [array]) { $Item.Target[0] } else { $Item.Target }
+  if (-not [System.IO.Path]::IsPathRooted($Target)) {
+    $Target = Join-Path (Split-Path -Parent $ScriptPath) $Target
+  }
+  $ScriptPath = (Resolve-Path -LiteralPath $Target).Path
+}
+$ScriptDir = Split-Path -Parent $ScriptPath
 $RUNNER = Join-Path $ScriptDir "$ENGINE-runner.ps1"
 if (-not (Test-Path $RUNNER)) { Write-Error "runner missing: $RUNNER"; exit 2 }
 

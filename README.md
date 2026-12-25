@@ -20,22 +20,20 @@ You only need the CLIs for the engines you intend to use.
 
 ## Install from GitHub
 
-Replace `<owner>` with the GitHub user or organization hosting this repository.
-
 ### Skills CLI (recommended)
 
 ```bash
 # Install globally for your coding agents
-npx skills add <owner>/subagents-skill -g
+npx skills add maeerk/subagents-skill -g
 
 # Or install into the current project
-npx skills add <owner>/subagents-skill
+npx skills add maeerk/subagents-skill
 ```
 
 ### Antigravity plugin
 
 ```bash
-agy plugin install https://github.com/<owner>/subagents-skill
+agy plugin install https://github.com/maeerk/subagents-skill
 ```
 
 ### Manual git clone (no Node.js required)
@@ -43,7 +41,7 @@ agy plugin install https://github.com/<owner>/subagents-skill
 **macOS / Linux:**
 
 ```bash
-git clone https://github.com/<owner>/subagents-skill.git ~/.local/share/subagents-skill
+git clone https://github.com/maeerk/subagents-skill.git ~/.local/share/subagents-skill
 mkdir -p ~/.agents/skills
 ln -s ~/.local/share/subagents-skill/skills/subagents ~/.agents/skills/subagents
 ```
@@ -51,7 +49,7 @@ ln -s ~/.local/share/subagents-skill/skills/subagents ~/.agents/skills/subagents
 **Windows (PowerShell):**
 
 ```powershell
-git clone https://github.com/<owner>/subagents-skill.git "$env:LOCALAPPDATA\subagents-skill"
+git clone https://github.com/maeerk/subagents-skill.git "$env:LOCALAPPDATA\subagents-skill"
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.agents\skills" | Out-Null
 New-Item -ItemType Junction -Path "$env:USERPROFILE\.agents\skills\subagents" `
   -Target "$env:LOCALAPPDATA\subagents-skill\skills\subagents"
