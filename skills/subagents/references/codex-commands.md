@@ -1,5 +1,9 @@
 # Codex Native App-Server Reference & Flags
 
+## Normalized security input
+
+Execution commands accept `--security-profile read-only|workspace-write|strict-review|unrestricted`, optional `--security-execution none|sandboxed|unrestricted|any`, or `--security-json '<object>'`. Every execution needs one of these or an explicit `-p`; nothing is assumed. These normalized options are mutually exclusive with explicit legacy `-p/--permission`; the adapter resolves them before provider startup and either uses the native translation or exits 2 without creating a worker. The export's `security` object records the enforcement evidence. This does not make a git worktree a sandbox; see `../SKILL.md` for the external-boundary requirement.
+
 ## Protocol Lifecycle (`codex app-server`)
 
 `scripts/codex-client.py` communicates directly with the Rust `codex` binary (`codex app-server --stdio`, or `codex app-server proxy` when `--process-model daemon` is used) over newline-delimited JSON-RPC 2.0:
@@ -32,7 +36,7 @@ Both Codex modes and cross-engine `devin` aliases are supported:
 | `agent-full-access`, `full-access`, `dangerous`, `bypass` | `danger-full-access` | `never` | `default` | Unrestricted workspace, host, and network access |
 | `workspace-write`, `accept-edits`, `code` | `workspace-write` (`writableRoots: [cwd]`) | `never` | `default` | Edits workspace freely; blocks outside writes & network |
 | `agent`, `auto-review`, `smart` | `workspace-write` (`approvalsReviewer: auto_review`) | `on-request` | `default` | Codex Auto Review subagent evaluates escalations |
-| `read-only`, `readonly`, `ask`, `auto` *(default)* | `read-only` | `never` | `default` | Read-only exploration; declines write/exec approvals (verified `2026-12-25`) |
+| `read-only`, `readonly`, `ask`, `auto` | `read-only` | `never` | `default` | Read-only exploration; declines write/exec approvals (verified `2026-12-25`) |
 | `plan` | `read-only` | `never` | `plan` | Planning collaboration mode without code edits |
 
 ## Daemon vs. In-Process Mode

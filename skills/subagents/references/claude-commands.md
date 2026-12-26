@@ -1,5 +1,9 @@
 # Claude Native CLI Reference & Flags
 
+## Normalized security input
+
+Execution commands accept `--security-profile read-only|workspace-write|strict-review|unrestricted`, optional `--security-execution none|sandboxed|unrestricted|any`, or `--security-json '<object>'`. Every execution needs one of these or an explicit `-p`; nothing is assumed. These normalized options are mutually exclusive with explicit legacy `-p/--permission`; the adapter resolves them before provider startup and either uses the native translation or exits 2 without creating a worker. The export's `security` object records the enforcement evidence. This does not make a git worktree a sandbox; see `../SKILL.md` for the external-boundary requirement.
+
 ## Verified CLI Surface (Claude Code 2.1.332)
 
 `scripts/claude-client.py` invokes the native executable directly; there is no npm package, Agent SDK dependency, or ACP bridge. The verified non-interactive shape is:

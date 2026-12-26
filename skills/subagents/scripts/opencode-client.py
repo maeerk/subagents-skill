@@ -13,6 +13,12 @@ input accounting is unknown; verified empirically in usage.
 """
 import argparse, hashlib, json, os, pathlib, re, subprocess, sys, time
 
+try:
+    import security_policy
+except ModuleNotFoundError:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import security_policy
+
 def _default_opencode_bin() -> str:
     base = pathlib.Path.home() / ".opencode" / "bin"
     for cand in ((base / "opencode.exe"), (base / "opencode")) if os.name == "nt" else ((base / "opencode"),):
@@ -38,7 +44,7 @@ OPENCODE_VALID_MODES = tuple(sorted(OPENCODE_READONLY_MODES | OPENCODE_WRITE_MOD
 
 def resolve_permission_mode(raw: str) -> bool:
     """Return True if --auto should be passed, False for read-only, else raise ValueError."""
-    key = (raw or DEFAULT_PERMISSION_MODE).strip().lower()
+    key = (raw or "").strip().lower()  # an explicit empty value must fail, not become auto
     if key in OPENCODE_READONLY_MODES:
         return False
     if key in OPENCODE_WRITE_MODES:
@@ -342,7 +348,7 @@ def run_once(args, text, session_id=None):
 
 
 def make_export(args, result):
-    return {
+    payload = {
         "sessionId": result.get("sessionId"),
         "stopReason": result.get("stopReason"),
         "isError": result.get("isError"),
@@ -359,6 +365,8 @@ def make_export(args, result):
         "effort": getattr(args, "effort", None),
         "provider": "opencode",
     }
+    security_policy.attach_security(payload, getattr(args, "security_resolution", None), legacy_permission=getattr(args, "permission", None))
+    return payload
 
 
 def write_export(pathspec, payload):
@@ -377,8 +385,19 @@ def exit_on_failure(args, result):
 
 def _check_perm(args):
     try:
-        resolve_permission_mode(getattr(args, "permission", DEFAULT_PERMISSION_MODE))
-    except ValueError as exc:
+        sec_res, perm = security_policy.resolve_adapter_security(
+            "opencode",
+            permission_mode=getattr(args, "permission", None),
+            security_profile=getattr(args, "security_profile", None),
+            security_execution=getattr(args, "security_execution", None),
+            security_json=getattr(args, "security_json", None),
+            cwd=getattr(args, "cwd", None) or os.getcwd(),
+            binary=OPENCODE,
+        )
+        args.security_resolution = sec_res
+        args.permission = perm
+        resolve_permission_mode(perm)
+    except (ValueError, security_policy.SecurityPolicyError) as exc:
         die(str(exc), 2)
 
 
@@ -587,7 +606,11 @@ def main():
         sp.add_argument("-E", "--effort", default=None,
                         choices=["none", "instant", "minimal", "low", "medium", "high", "xhigh", "max"],
                         help="passed to opencode --variant; free models may ignore it. Default unset.")
-        sp.add_argument("-p", "--permission", "--permission-mode", dest="permission", default=DEFAULT_PERMISSION_MODE)
+        sp.add_argument("-p", "--permission", "--permission-mode", dest="permission", default=None,
+                        help="required unless --security-profile is given; no default")
+        sp.add_argument("--security-profile", default=None)
+        sp.add_argument("--security-execution", default=None, choices=["none", "sandboxed", "unrestricted", "any"])
+        sp.add_argument("--security-json", default=None)
         sp.add_argument("-C", "--cwd", default=os.getcwd())
         sp.add_argument("-f", "--file")
         sp.add_argument("--export")

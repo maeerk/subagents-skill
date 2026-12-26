@@ -2,6 +2,12 @@
 
 Transport: HTTPS REST + SSE against `https://api.capy.ai/api/v1`. Auth: `Authorization: Bearer $CAPY_API_KEY` on every request. Errors are tagged JSON — match `_tag`, not prose. 429s carry `retryAfterSeconds`; thread creation takes a caller-minted `requestId` for idempotent retry.
 
+Every execution needs an explicit `-p auto|dangerous` (or `--security-profile unrestricted`); nothing is assumed.
+
+## Normalized security input
+
+Execution commands accept the uniform normalized-security flags, but Capy can satisfy only explicit `unrestricted`: read-only-like and strict profiles exit 2 because threads execute remotely with full user filesystem access. With `SUBAGENT_DISPATCH_ID` (set by `wave-launch`) or `--dispatch-id`, the caller-minted thread `requestId` and first-message `clientKey` are deterministic UUIDv5 values and are recorded in export/pin metadata; direct ad-hoc calls use random UUIDs.
+
 ## Endpoints used
 | endpoint | purpose |
 |---|---|

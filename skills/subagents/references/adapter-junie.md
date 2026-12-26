@@ -10,8 +10,8 @@ Transport: JetBrains Junie over ACP (`junie --acp true`, stdio JSON-RPC) via `sc
 - quota: `junie-runner.sh quota` — JetBrains AI credits window
 
 ## Permission semantics — write-probe verified 2026-12-25
-- **`-p auto` (the default) approves EVERYTHING** — skip-permissions + native auto mode; a probe task wrote files with zero human approval (`2026-12-25`). Never point a default junie lane at a tree you cannot afford modified. Unknown `-p` values hard-error with the valid list.
-- `-p read-only`/`plan`/`ask`: permission requests auto-reject headless → effectively read-only; use for review lanes
+- **`-p auto` approves EVERYTHING** — skip-permissions + native auto mode; a probe task wrote files with zero human approval (`2026-12-25`). Never point a default junie lane at a tree you cannot afford modified. Unknown `-p` values hard-error with the valid list.
+- `-p read-only`/`plan`/`ask`: permission requests auto-reject headless → write-protected in probes; use for write-protected review lanes, but do not treat that as untrusted-input isolation
 - `-p accept-edits`: approves only `edit`-kind tool calls; shell/web stay denied
 - `dangerous`/`bypass`/`yolo`/`agent-full-access` → native bypass
 

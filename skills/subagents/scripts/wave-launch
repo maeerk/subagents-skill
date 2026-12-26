@@ -7,18 +7,18 @@
 # Usage:
 #   wave-launch --engine claude --model sonnet --worktree /path/wt \
 #     --tag lane-a --brief /tmp/lane-a.brief.md \
-#     [--effort high] [--permission auto] [--timeout SEC] [--dry-run] \
-#     [--telemetry | --no-telemetry] \
+#     [--effort high] (--permission MODE | --security-profile PROFILE [--security-execution MODE]) \
+#     [--timeout SEC] [--dry-run] [--telemetry | --no-telemetry] \
 #     [--role reviewer] [--task-category audit] [--complexity medium] \
 #     [--context "publication-safe one-liner"]
 #   wave-launch --wait-any <tag...> [--stall-minutes N] [--poll-interval SEC] [--json]
 #   wave-launch --wait-all <tag...> [--stall-minutes N] [--poll-interval SEC] [--json]
 #   wave-launch --status [tag...] [--stall-minutes N] [--json]
 #
-# NOTE: default -p auto is enforced read-only ONLY on codex (devin: effectively,
-# permission prompts auto-reject headless). gemini/junie/opencode write files without
-# asking at auto; capy ignores -p entirely (full disk access). For implementation lanes
-# pass --permission accept-edits or stronger per engine; see SKILL.md provider matrix.
+# Security note: there is intentionally no silent permission default. Legacy
+# --permission retains provider-specific semantics; --security-profile requests the
+# normalized execution-layer policy in security_policy.py. A git worktree is not a
+# security sandbox. strict-review requires SUBAGENTS_ISOLATION_MANIFEST.
 set -euo pipefail
 
 SOURCE="${BASH_SOURCE[0]}"
@@ -43,7 +43,9 @@ for arg in "$@"; do
 done
 
 ENGINE="" MODEL="" EFFORT="" WT="" TAG="" BRIEF=""
-ROLE="other" CAT="chore" CX="medium" CONTEXT="" PERM="auto"
+ROLE="other" CAT="chore" CX="medium" CONTEXT=""
+PERM="" PERM_SET=0 SECPROFILE="" SECEXEC="" SECJSON=""
+SECPROFILE_SET=0 SECEXEC_SET=0 SECJSON_SET=0
 DRY=0 TIMEOUT="" TELEMETRY_MODE=""
 
 while [[ $# -gt 0 ]]; do
@@ -58,13 +60,16 @@ while [[ $# -gt 0 ]]; do
     --task-category) CAT="${2:-}"; shift 2;;
     --complexity) CX="${2:-}"; shift 2;;
     --context) CONTEXT="${2:-}"; shift 2;;
-    --permission) PERM="${2:-}"; shift 2;;
+    --permission) PERM="${2:-}"; PERM_SET=1; shift 2;;
+    --security-profile) SECPROFILE="${2:-}"; SECPROFILE_SET=1; shift 2;;
+    --security-execution) SECEXEC="${2:-}"; SECEXEC_SET=1; shift 2;;
+    --security-json) SECJSON="${2:-}"; SECJSON_SET=1; shift 2;;
     --timeout) TIMEOUT="${2:-}"; shift 2;;
     --telemetry) TELEMETRY_MODE="on"; shift;;
     --no-telemetry) TELEMETRY_MODE="off"; shift;;
     --dry-run) DRY=1; shift;;
     -h|--help)
-      sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
       exit 0;;
     *) echo "unknown flag: $1" >&2; exit 2;;
   esac
@@ -83,10 +88,69 @@ if [[ -n "$TIMEOUT" && ! "$TIMEOUT" =~ ^[0-9]+$ ]]; then
   echo "--timeout must be a positive integer (seconds)" >&2
   exit 2
 fi
+for pair in "profile:$SECPROFILE_SET:$SECPROFILE" "execution:$SECEXEC_SET:$SECEXEC" "json:$SECJSON_SET:$SECJSON"; do
+  if [[ "$pair" == *:1: ]]; then
+    echo "--security-${pair%%:*} requires a non-empty value" >&2
+    exit 2
+  fi
+done
+if [[ -n "$SECEXEC" && -z "$SECPROFILE" && -z "$SECJSON" ]]; then
+  echo "--security-execution requires --security-profile or --security-json" >&2
+  exit 2
+fi
+if [[ -n "$SECPROFILE" && -n "$SECJSON" ]]; then
+  echo "--security-profile and --security-json are mutually exclusive" >&2
+  exit 2
+fi
+if [[ ( -n "$SECPROFILE" || -n "$SECJSON" ) && "$PERM_SET" == "1" ]]; then
+  echo "ambiguous security configuration: pass either --permission or --security-profile/--security-json, not both" >&2
+  exit 2
+fi
+if [[ "$PERM_SET" == "0" && -z "$SECPROFILE" && -z "$SECJSON" ]]; then
+  echo "missing explicit security configuration: pass --permission MODE for legacy provider semantics or --security-profile PROFILE" >&2
+  exit 2
+fi
+if [[ "$PERM_SET" == "1" && -z "$PERM" ]]; then
+  echo "--permission requires a non-empty mode" >&2
+  exit 2
+fi
 
 RUNNER_DIR="${SUBAGENTS_RUNNER_DIR:-$SCRIPT_DIR}"
 RUNNER="$RUNNER_DIR/${ENGINE}-runner.sh"
 [[ -x "$RUNNER" ]] || { echo "runner missing or not executable: $RUNNER" >&2; exit 2; }
+
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)}"
+if [[ -z "$PYTHON_BIN" ]]; then
+  echo "Error: Python 3.9+ is required for security preflight and lifecycle journaling" >&2
+  exit 2
+fi
+"$PYTHON_BIN" -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null || {
+  echo "Error: Python 3.9+ is required for security preflight and lifecycle journaling" >&2
+  exit 2
+}
+
+STAGE_DIR="${SUBAGENTS_STAGE_DIR:-/tmp}"
+STAGE_DIR="${STAGE_DIR%/}"
+mkdir -p "$STAGE_DIR"
+
+# Normalized security is validated synchronously at the execution boundary. A failure
+# here means no closeout, no provider process, and no remote thread is ever created.
+if [[ -n "$SECPROFILE" || -n "$SECJSON" ]]; then
+  SEC_CHECK=(check --engine "$ENGINE" --cwd "$WT")
+  if [[ -n "$SECPROFILE" ]]; then
+    SEC_CHECK+=(--profile "$SECPROFILE")
+  fi
+  if [[ -n "$SECEXEC" ]]; then
+    SEC_CHECK+=(--execution "$SECEXEC")
+  fi
+  if [[ -n "$SECJSON" ]]; then
+    SEC_CHECK+=(--security-json "$SECJSON")
+  fi
+  if ! "$PYTHON_BIN" "$SCRIPT_DIR/security_policy.py" "${SEC_CHECK[@]}" >/dev/null; then
+    echo "security preflight failed; worker was not launched" >&2
+    exit 2
+  fi
+fi
 
 # Resolve optional companion agent-telemetry runner.
 find_telemetry_runner() {
@@ -146,8 +210,6 @@ case "$TELEMETRY_MODE" in
 esac
 
 # devin takes its effort from the model name; its runner rejects -E.
-# When telemetry is active, derive the embedded effort so recorded metadata matches
-# what actually runs (or "embedded" if not encoded in the model id).
 PASS_EFFORT=""
 RECORDED_EFFORT="${EFFORT:-default}"
 if [[ "$ENGINE" == "devin" ]]; then
@@ -166,9 +228,6 @@ elif [[ -n "$EFFORT" ]]; then
   PASS_EFFORT="$EFFORT"
 fi
 
-STAGE_DIR="${SUBAGENTS_STAGE_DIR:-/tmp}"
-STAGE_DIR="${STAGE_DIR%/}"
-mkdir -p "$STAGE_DIR"
 STAGE="${STAGE_DIR}/subagent-${TAG}"
 REPORT="${STAGE}.report.md"
 WAVE_INDEX="${WAVE_INDEX:-${STAGE_DIR}/subagent-wave-index.tsv}"
@@ -179,14 +238,44 @@ if [[ "$USE_TELEMETRY" == "1" ]]; then
     --context "$CONTEXT" -C "$WT")"
   [[ -n "$RID" ]] || { echo "agent-telemetry begin returned empty rid" >&2; exit 2; }
 else
-  RAND_HEX=""
-  if command -v python3 >/dev/null 2>&1; then
-    RAND_HEX="$(python3 -c 'import secrets; print(secrets.token_hex(2))' 2>/dev/null || true)"
-  fi
+  RAND_HEX="$("$PYTHON_BIN" -c 'import secrets; print(secrets.token_hex(2))' 2>/dev/null || true)"
   if [[ -z "$RAND_HEX" ]]; then
     RAND_HEX="$(printf '%04x' "$RANDOM")"
   fi
   RID="r-$(date -u +%Y%m%dT%H%M%SZ)-${RAND_HEX}"
+fi
+
+# Acquire the per-tag dispatch lock before touching shared report/meta files. The lock
+# is also the write-ahead dispatch journal used to prevent duplicate same-tag workers.
+LOCK_ACQUIRED=0
+if [[ "$DRY" == "0" ]]; then
+  ACQ_EXTRA=()
+  # Telemetry rids are allocated by the companion system, so a never-launched prepared
+  # dispatch cannot safely reuse an old telemetry id. A fresh id is harmless there: by
+  # definition no provider process/thread was ever created from that prepared journal.
+  if [[ "$USE_TELEMETRY" == "1" ]]; then
+    ACQ_EXTRA+=(--no-reuse)
+  fi
+  # ${A[@]+...} keeps bash 3.2 (macOS /bin/bash) from failing on an empty array under set -u.
+  if ! ACQ_JSON="$("$PYTHON_BIN" "$SCRIPT_DIR/wave-lifecycle" acquire --stage-dir "$STAGE_DIR" --tag "$TAG" --engine "$ENGINE" --rid "$RID" ${ACQ_EXTRA[@]+"${ACQ_EXTRA[@]}"} 2>&1)"; then
+    if [[ "$ACQ_JSON" == *'"acquired": false'* ]]; then
+      echo "lane tag '$TAG' already has an active or uncertain worker; refusing duplicate dispatch" >&2
+      echo "inspect: $SCRIPT_DIR/wave-lifecycle inspect --stage-dir '$STAGE_DIR' --tag '$TAG'" >&2
+      echo "once you know the worker is gone: $SCRIPT_DIR/wave-lifecycle release --stage-dir '$STAGE_DIR' --tag '$TAG'" >&2
+    else
+      echo "could not acquire the lane lock for '$TAG':" >&2
+      printf '%s\n' "$ACQ_JSON" >&2
+    fi
+    if [[ "$USE_TELEMETRY" == "1" ]]; then
+      "$SR" abandon --id "$RID" >/dev/null 2>&1 || true
+    fi
+    exit 2
+  fi
+  LOCK_ACQUIRED=1
+  ACQ_RID="$("$PYTHON_BIN" -c 'import json,sys; print(json.loads(sys.argv[1]).get("rid") or "")' "$ACQ_JSON" 2>/dev/null || true)"
+  if [[ -n "$ACQ_RID" ]]; then
+    RID="$ACQ_RID"
+  fi
 fi
 
 EXPORT="${STAGE}-${RID}.export.json"
@@ -194,12 +283,14 @@ LOG="${STAGE}-${RID}.runner.log"
 DONE="${STAGE}-${RID}.done"
 TMARK="${STAGE}-${RID}.timeout"
 CLOSEOUT="${STAGE}-${RID}.closeout.sh"
-rm -f -- "$EXPORT" "$LOG" "$DONE" "$REPORT" "$TMARK"
+if [[ "$DRY" == "0" ]]; then
+  rm -f -- "$EXPORT" "$EXPORT.dispatched" "$LOG" "$DONE" "$REPORT" "$TMARK"
+fi
 
 # --timeout: junie gets it in-band (its client default is 600s and would fire first);
 # everything gets a watchdog at T (or T+120 where the in-band timer needs room for its
-# graceful exit). Runner scripts end in exec, so the watchdog's SIGTERM reaches the python
-# client directly — clients turn cancel-file/SIGTERM into a partial export, not a silent death.
+# graceful exit). The watchdog first records cancel_requested and touches the portable
+# cancel file, then escalates to process termination.
 INBAND_TIMEOUT=""
 WATCHDOG=""
 if [[ -n "$TIMEOUT" ]]; then
@@ -211,6 +302,16 @@ if [[ -n "$TIMEOUT" ]]; then
   fi
 fi
 
+# Runner logs stay empty until the end at verbosity 0, which would make every long lane look
+# stalled. Default to 1 (one stderr line per tool call); a level the user set wins.
+VERBOSITY_VAR=""
+case "$ENGINE" in
+  claude|gemini|capy|opencode) VERBOSITY_VAR="$(printf '%s' "$ENGINE" | tr 'a-z' 'A-Z')_SUBAGENT_VERBOSITY";;
+  codex|devin|junie) VERBOSITY_VAR="$(printf '%s' "$ENGINE" | tr 'a-z' 'A-Z')_VERBOSITY";;
+esac
+VERBOSITY_LINE=""
+[[ -n "$VERBOSITY_VAR" ]] && VERBOSITY_LINE="export ${VERBOSITY_VAR}=\"\${${VERBOSITY_VAR}:-1}\""
+
 # Shell-quote every dynamic value embedded into the generated closeout script.
 q() { printf '%q' "$1"; }
 
@@ -221,7 +322,20 @@ fi
 if [[ -n "$INBAND_TIMEOUT" ]]; then
   RUNNER_ARGS_LINES+=" --timeout $(q "$INBAND_TIMEOUT")"
 fi
-RUNNER_ARGS_LINES+=" -p $(q "$PERM") -C $(q "$WT") -f $(q "$BRIEF") --export=$(q "$EXPORT"))"
+if [[ -n "$SECPROFILE" || -n "$SECJSON" ]]; then
+  if [[ -n "$SECPROFILE" ]]; then
+    RUNNER_ARGS_LINES+=" --security-profile $(q "$SECPROFILE")"
+  fi
+  if [[ -n "$SECEXEC" ]]; then
+    RUNNER_ARGS_LINES+=" --security-execution $(q "$SECEXEC")"
+  fi
+  if [[ -n "$SECJSON" ]]; then
+    RUNNER_ARGS_LINES+=" --security-json $(q "$SECJSON")"
+  fi
+else
+  RUNNER_ARGS_LINES+=" -p $(q "$PERM")"
+fi
+RUNNER_ARGS_LINES+=" -C $(q "$WT") -f $(q "$BRIEF") --export=$(q "$EXPORT"))"
 
 cat >"$CLOSEOUT" <<CLOSEOF
 #!/usr/bin/env bash
@@ -231,6 +345,7 @@ RUNNER=$(q "$RUNNER")
 WT=$(q "$WT")
 TAG=$(q "$TAG")
 RID=$(q "$RID")
+ENGINE=$(q "$ENGINE")
 EXPORT=$(q "$EXPORT")
 REPORT=$(q "$REPORT")
 LOG=$(q "$LOG")
@@ -239,14 +354,40 @@ TMARK=$(q "$TMARK")
 WATCHDOG=$(q "$WATCHDOG")
 USE_TELEMETRY=$(q "$USE_TELEMETRY")
 SR=$(q "$SR")
+STAGE_DIR=$(q "$STAGE_DIR")
+PYLIFE=$(q "$PYTHON_BIN")
+LIFECYCLE=$(q "$SCRIPT_DIR/wave-lifecycle")
+export SUBAGENT_DISPATCH_ID=$(q "$RID")
+
+# A terminal sentinel makes this closeout terminal and non-reentrant. Recovery must never
+# silently spawn a duplicate worker just because the same generated script was re-run.
+if [[ -s "$(q "$DONE")" ]] && grep -q '^rc=' "$(q "$DONE")" 2>/dev/null; then
+  exit 0
+fi
 ${RUNNER_ARGS_LINES}
+${VERBOSITY_LINE}
+
+life_record() {
+  "\$PYLIFE" "\$LIFECYCLE" record --stage-dir "\$STAGE_DIR" --tag "\$TAG" --engine "\$ENGINE" --rid "\$RID" "\$@" >/dev/null 2>&1 || true
+}
+life_release() {
+  "\$PYLIFE" "\$LIFECYCLE" release --stage-dir "\$STAGE_DIR" --tag "\$TAG" --engine "\$ENGINE" --rid "\$RID" >/dev/null 2>&1 || true
+}
+
+# Claiming the prepared journal is a single-use compare-and-set. A closeout that dies
+# mid-flight cannot later be re-executed to spawn a duplicate worker; recovery must be
+# deliberate rather than blind script re-execution.
+if ! "\$PYLIFE" "\$LIFECYCLE" claim --stage-dir "\$STAGE_DIR" --tag "\$TAG" --engine "\$ENGINE" --rid "\$RID" --closeout-pid "\$\$" >/dev/null 2>&1; then
+  exit 0
+fi
 
 rm -f -- "\$TMARK"
 "\$RUNNER" "\${RUNNER_ARGS[@]}" >"\$LOG" 2>&1 &
 wpid=\$!
+life_record --state running --runner-pid "\$wpid" --export "\$EXPORT" --done "\$DONE"
 wdog=""
 if [[ -n "\$WATCHDOG" ]]; then
-  ( sleep "\$WATCHDOG" && touch "\$TMARK" && touch "\${EXPORT}.cancel" 2>/dev/null && kill -TERM "\$wpid" 2>/dev/null && sleep 20 && kill -KILL "\$wpid" 2>/dev/null ) &
+  ( sleep "\$WATCHDOG"; touch "\$TMARK" 2>/dev/null; "\$PYLIFE" "\$LIFECYCLE" record --stage-dir "\$STAGE_DIR" --tag "\$TAG" --engine "\$ENGINE" --rid "\$RID" --cancellation cancel_requested >/dev/null 2>&1; touch "\${EXPORT}.cancel" 2>/dev/null; kill -TERM "\$wpid" 2>/dev/null; sleep 20; kill -KILL "\$wpid" 2>/dev/null ) &
   wdog=\$!
 fi
 wait "\$wpid" || rc=\$?
@@ -255,14 +396,59 @@ if [[ -n "\$wdog" ]]; then
   wait "\$wdog" 2>/dev/null || true
 fi
 
+cancel_requested=no
+[[ -f "\$TMARK" || -f "\${EXPORT}.cancel" ]] && cancel_requested=yes
+interrupted=no
+remote_status=not_applicable
+if [[ -s "\$EXPORT" ]]; then
+  interrupted=\$("\$PYLIFE" -I -c 'import json,sys
+try:
+ d=json.load(open(sys.argv[1], encoding="utf-8"))
+ print("yes" if d.get("interrupted") else "no")
+except Exception:
+ print("no")' "\$EXPORT" 2>/dev/null || printf no)
+  if [[ "\$ENGINE" == "capy" ]]; then
+    remote_status=\$("\$PYLIFE" -I -c 'import json,sys
+try:
+ d=json.load(open(sys.argv[1], encoding="utf-8"))
+ print(((d.get("provider_meta") or {}).get("status") or "unknown"))
+except Exception:
+ print("unknown")' "\$EXPORT" 2>/dev/null || printf unknown)
+  fi
+fi
+if [[ "\$ENGINE" == "capy" ]]; then
+  # The thread runs in the cloud, so only its own status (or never dispatching) proves it stopped.
+  case "\$remote_status" in
+    idle|archived) execution_state=stopped;;
+    running|working|active) execution_state=running;;
+    *) execution_state=unknown
+       [[ ! -e "\${EXPORT}.dispatched" && ! -s "\$EXPORT" ]] && execution_state=stopped;;
+  esac
+  if [[ "\$cancel_requested" == "no" ]]; then
+    cancellation=not_requested
+  elif [[ "\$execution_state" == "stopped" ]]; then
+    cancellation=cancellation_confirmed
+  else
+    cancellation=cancellation_failed
+  fi
+elif [[ "\$cancel_requested" == "no" ]]; then
+  cancellation=not_requested
+  execution_state=stopped
+elif [[ "\$interrupted" == "yes" ]]; then
+  cancellation=cancellation_confirmed
+  execution_state=stopped
+else
+  cancellation=cancellation_failed
+  execution_state=unknown
+fi
+
 # Read-only and cloud workers cannot write the report file: keep a worker-written one,
 # else extract the final answer of a successful run from the export.
 report_source=none
 if [[ -s "\$REPORT" ]]; then
   report_source=worker
 elif [[ "\$rc" == 0 && -s "\$EXPORT" ]]; then
-  PY_BIN="\$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
-  if [[ -n "\$PY_BIN" ]] && "\$PY_BIN" -I -c '
+  if "\$PYLIFE" -I -c '
 import json, os, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 text = d.get("text") or ""
@@ -287,13 +473,13 @@ if [[ "\$USE_TELEMETRY" == "1" ]]; then
   if [[ -s "\$EXPORT" ]]; then
     FROM_REPORT=()
     [[ -s "\$REPORT" ]] && FROM_REPORT=(--from-report "\$REPORT")
-    if "\$SR" finish --id "\$RID" -C "\$WT" --export="\$EXPORT" "\${FROM_REPORT[@]}" "\${QUOTA[@]}" >>"\$LOG" 2>&1; then
+    if "\$SR" finish --id "\$RID" -C "\$WT" --export="\$EXPORT" \${FROM_REPORT[@]+"\${FROM_REPORT[@]}"} \${QUOTA[@]+"\${QUOTA[@]}"} >>"\$LOG" 2>&1; then
       closeout=finished
     else
       closeout=finish_failed
     fi
   else
-    if "\$SR" abandon --id "\$RID" "\${QUOTA[@]}" >>"\$LOG" 2>&1; then
+    if "\$SR" abandon --id "\$RID" \${QUOTA[@]+"\${QUOTA[@]}"} >>"\$LOG" 2>&1; then
       closeout=abandoned
     else
       closeout=abandon_failed
@@ -305,8 +491,20 @@ fi
 
 thit=no
 [[ -f "\$TMARK" || "\$rc" == "124" ]] && thit=yes
-printf 'rid=%s\ntag=%s\nrc=%s\ncloseout=%s\ntimeout_hit=%s\nquota_refused=%s\nexport=%s\nreport=%s\nreport_source=%s\nlog=%s\n' \\
-  "\$RID" "\$TAG" "\$rc" "\$closeout" "\$thit" "\$quota_refused" "\$EXPORT" "\$REPORT" "\$report_source" "\$LOG" >"\$DONE"
+execution_scope=local
+[[ "\$ENGINE" == "capy" ]] && execution_scope=remote
+# A capy thread that may still be running keeps its lock, so the tag cannot be relaunched.
+final_state=completed
+[[ "\$execution_state" != "stopped" ]] && final_state=remote_unknown
+life_record --state "\$final_state" --cancellation "\$cancellation" --execution "\$execution_state" --remote-status "\$remote_status" --execution-scope "\$execution_scope" --local-observer-exited yes
+printf 'rid=%s\ntag=%s\nrc=%s\ncloseout=%s\ntimeout_hit=%s\nquota_refused=%s\nexport=%s\nreport=%s\nreport_source=%s\nlog=%s\ncancellation=%s\nexecution_state=%s\nremote_status=%s\nexecution_scope=%s\nlocal_observer_exited=%s\n' \
+  "\$RID" "\$TAG" "\$rc" "\$closeout" "\$thit" "\$quota_refused" "\$EXPORT" "\$REPORT" "\$report_source" "\$LOG" "\$cancellation" "\$execution_state" "\$remote_status" "\$execution_scope" "yes" >"\$DONE.tmp"
+mv -f "\$DONE.tmp" "\$DONE"
+if [[ "\$final_state" == "completed" ]]; then
+  life_release
+else
+  echo "capy thread state is \$execution_state; lane lock kept. Once it is gone: \$LIFECYCLE release --stage-dir '\$STAGE_DIR' --tag '\$TAG'" >>"\$LOG"
+fi
 CLOSEOF
 chmod +x "$CLOSEOUT"
 
@@ -323,9 +521,7 @@ fi
 
 META_RID="${STAGE}-${RID}.meta.json"
 META_TAG="${STAGE}.meta.json"
-PY_META_BIN="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
-if [[ -n "$PY_META_BIN" ]]; then
-  "$PY_META_BIN" -I -c '
+"$PYTHON_BIN" -I -c '
 import json, sys, time
 meta = {
     "rid": sys.argv[1],
@@ -333,22 +529,28 @@ meta = {
     "engine": sys.argv[3],
     "model": sys.argv[4],
     "effort": sys.argv[5],
-    "permission": sys.argv[6],
-    "worktree": sys.argv[7],
+    "permission": sys.argv[6] or None,
+    "securityProfile": sys.argv[7] or None,
+    "securityExecution": sys.argv[8] or None,
+    "securityJson": sys.argv[9] or None,
+    "worktree": sys.argv[10],
     "startedAtUnix": time.time(),
-    "export": sys.argv[8],
-    "report": sys.argv[9],
-    "log": sys.argv[10],
-    "done": sys.argv[11],
+    "export": sys.argv[11],
+    "report": sys.argv[12],
+    "log": sys.argv[13],
+    "done": sys.argv[14],
+    "dispatchState": "prepared",
 }
 payload = json.dumps(meta, indent=2) + "\n"
-for target in (sys.argv[12], sys.argv[13]):
+for target in (sys.argv[15], sys.argv[16]):
     with open(target, "w", encoding="utf-8") as f:
         f.write(payload)
-' "$RID" "$TAG" "$ENGINE" "$MODEL" "$RECORDED_EFFORT" "$PERM" "$WT" "$EXPORT" "$REPORT" "$LOG" "$DONE" "$META_RID" "$META_TAG"
-fi
+' "$RID" "$TAG" "$ENGINE" "$MODEL" "$RECORDED_EFFORT" "$PERM" "$SECPROFILE" "$SECEXEC" "$SECJSON" "$WT" "$EXPORT" "$REPORT" "$LOG" "$DONE" "$META_RID" "$META_TAG"
+
+# Write the wave index before spawning. If this launcher crashes here, the journal and
+# index still expose a prepared dispatch instead of making it invisible.
+printf '%s\t%s\t%s\t%s\n' "$RID" "$TAG" "$DONE" "$WT" >>"$WAVE_INDEX"
 
 # Detach stdio so callers piping stdout (e.g. | tail) do not block until the worker ends.
 "$CLOSEOUT" >/dev/null 2>&1 </dev/null &
-printf '%s\t%s\t%s\t%s\n' "$RID" "$TAG" "$DONE" "$WT" >>"$WAVE_INDEX"
 echo "launched rid=$RID mode=$MODE_LABEL tag=$TAG done=$DONE"

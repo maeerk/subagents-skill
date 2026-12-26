@@ -27,8 +27,35 @@ jobs:
             test -x "$f"
           done
           test -x skills/subagents/scripts/quota-summary.py
+          test -x skills/subagents/scripts/security_policy.py
+          test -x skills/subagents/scripts/wave-lifecycle
           test -x skills/subagents/scripts/wave-status
+          python3 - <<'PY'
+          import pathlib
+          for f in (
+              "skills/subagents/scripts/security_policy.py",
+              "skills/subagents/scripts/wave-lifecycle",
+              "skills/subagents/scripts/wave-status",
+          ):
+              src = pathlib.Path(f).read_text(encoding="utf-8")
+              compile(src, f, "exec")
+          PY
       - name: Run unit & fixture tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python3 -B -m unittest discover -s tests -v
+
+  system-bash:
+    # macOS ships bash 3.2 as /bin/bash, where the launcher must also work.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Wave tests with /bin/bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          /bin/bash -n skills/subagents/scripts/wave-launch
+          PATH="/bin:$PATH" python3 -B -m unittest discover -s tests -p 'test_wave_*.py' -v

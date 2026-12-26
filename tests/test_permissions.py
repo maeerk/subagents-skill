@@ -1,9 +1,15 @@
 import ast
+import contextlib
 import importlib.util
+import io
+import os
 import pathlib
 import subprocess
+import sys
+import tempfile
 import types
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "subagents" / "scripts"
@@ -25,30 +31,6 @@ gemini_mod = load_module("gemini-acp-client.py")
 junie_mod = load_module("junie-acp-client.py")
 capy_mod = load_module("capy-client.py")
 opencode_mod = load_module("opencode-client.py")
-
-
-class TestPermissionDefaults(unittest.TestCase):
-    def test_all_engines_default_to_auto(self):
-        self.assertEqual(claude_mod.DEFAULT_PERMISSION_MODE, "auto")
-        self.assertEqual(codex_mod.DEFAULT_PERMISSION_MODE, "auto")
-        self.assertEqual(devin_mod.DEFAULT_PERMISSION_MODE, "auto")
-        self.assertEqual(gemini_mod.DEFAULT_PERMISSION_MODE, "auto")
-        self.assertEqual(junie_mod.DEFAULT_PERM, "auto")
-        self.assertEqual(capy_mod.DEFAULT_PERMISSION_MODE, "auto")
-        self.assertEqual(opencode_mod.DEFAULT_PERMISSION_MODE, "auto")
-
-    def test_bare_parse_defaults_match_auto(self):
-        _, opts, _ = codex_mod.parse_args(["ephemeral", "hi"])
-        self.assertEqual(opts["permission_mode"], "auto")
-        self.assertEqual(codex_mod.PERMISSION_MODE_MAP[opts["permission_mode"]][0], "read-only")
-
-        _, opts, _ = devin_mod.parse_args(["ephemeral", "hi"])
-        self.assertEqual(opts["permission_mode"], "auto")
-        self.assertEqual(devin_mod.resolve_permission_mode(opts["permission_mode"]), "ask")
-
-        _, opts, _ = junie_mod.parse_cli(["ephemeral", "hi"])
-        self.assertEqual(opts["perm"], "auto")
-        self.assertEqual(opts["effort"], junie_mod.DEFAULT_EFFORT)
 
 
 class TestPermissionMappings(unittest.TestCase):
@@ -149,7 +131,65 @@ class TestPermissionMappings(unittest.TestCase):
             capy_mod.resolve_permission_mode("read-olny")
 
 
+class TestEmptyPermissionFailsClosed(unittest.TestCase):
+    """An explicit empty -p (e.g. an unset shell variable) must never become auto."""
+
+    def test_every_resolver_rejects_empty(self):
+        cases = {
+            "claude": (claude_mod.resolve_permission_mode, claude_mod.ClaudeClientError),
+            "devin": (devin_mod.resolve_permission_mode, devin_mod.AcpError),
+            "gemini": (gemini_mod.normalize_permission_mode, gemini_mod.GeminiClientError),
+            "junie": (junie_mod.resolve_permission_mode, junie_mod.JunieAcpError),
+            "capy": (capy_mod.resolve_permission_mode, ValueError),
+            "opencode": (opencode_mod.resolve_permission_mode, ValueError),
+        }
+        for engine, (resolve, error) in cases.items():
+            for raw in ("", "   "):
+                with self.subTest(engine=engine, raw=raw), self.assertRaises(error):
+                    resolve(raw)
+        with self.assertRaises(codex_mod.CodexClientError):
+            codex_mod.parse_args(["ephemeral", "-p", "", "hi"])
+
+    def test_junie_trailing_flag_without_value_errors(self):
+        with self.assertRaisesRegex(junie_mod.JunieAcpError, "requires a permission mode"):
+            junie_mod.parse_cli(["ephemeral", "hi", "-p"])
+
+    def test_empty_env_var_is_not_a_permission(self):
+        with mock.patch.dict(os.environ, {"JUNIE_SUBAGENT_PERM": ""}):
+            with self.assertRaisesRegex(junie_mod.JunieAcpError, "--security-profile"):
+                junie_mod.parse_cli(["ephemeral", "hi"])
+
+    def test_invalid_env_default_errors(self):
+        with mock.patch.dict(os.environ, {"JUNIE_SUBAGENT_PERM": "read-olny"}):
+            with self.assertRaises(junie_mod.JunieAcpError):
+                junie_mod.parse_cli(["ephemeral", "hi"])
+
+
 class TestRunnerEndToEndFailClosed(unittest.TestCase):
+    def test_all_runners_refuse_a_bare_run(self):
+        # Vendor CLIs and credentials are hidden, so a regression cannot reach a provider.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"HOME": tmp, "XDG_CONFIG_HOME": tmp, "XDG_CACHE_HOME": tmp,
+                   "PATH": "/usr/bin:/bin", "PYTHON_BIN": sys.executable}
+            for engine in ("claude", "codex", "devin", "gemini", "junie", "capy", "opencode"):
+                with self.subTest(engine=engine):
+                    proc = subprocess.run(
+                        [str(SCRIPTS_DIR / f"{engine}-runner.sh"), "ephemeral", "hello"],
+                        capture_output=True, text=True, timeout=30, check=False, env=env, cwd=tmp,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("--security-profile", proc.stderr + proc.stdout)
+
+    def test_all_runners_reject_empty_mode(self):
+        for engine in ("claude", "codex", "devin", "gemini", "junie", "capy", "opencode"):
+            with self.subTest(engine=engine):
+                proc = subprocess.run(
+                    [str(SCRIPTS_DIR / f"{engine}-runner.sh"), "ephemeral", "-p", "", "hello"],
+                    capture_output=True, text=True, timeout=10, check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"{engine} accepted an empty -p")
+                self.assertIn("permission mode", (proc.stderr + proc.stdout).lower())
+
     def test_all_runners_reject_typo_mode(self):
         for engine in ("claude", "codex", "devin", "gemini", "junie", "capy", "opencode"):
             runner = SCRIPTS_DIR / f"{engine}-runner.sh"
@@ -234,6 +274,16 @@ class TestSurgicalP0Regressions(unittest.TestCase):
         self.assertEqual(ok["stopReason"], "settled")
         self.assertFalse(ok["isError"])
         self.assertFalse(ok["interrupted"])
+
+    def test_capy_verbose_streams_tool_calls(self):
+        frames = b'event: tool_call\ndata: {"callId": "c1", "name": "edit"}\n\n'
+        for verbose, expected in ((1, "[tool] edit"), (0, "")):
+            err = io.StringIO()
+            with mock.patch.object(capy_mod.urllib.request, "urlopen", return_value=io.BytesIO(frames)):
+                with contextlib.redirect_stderr(err):
+                    out = capy_mod._stream_once({"apiKey": "test"}, "jam_1", 5, verbose=verbose)
+            self.assertEqual(err.getvalue().strip(), expected)
+            self.assertEqual(len(out["toolCalls"]), 1)
 
     def test_junie_execute_turn_has_no_undefined_opts_ref(self):
         source = (SCRIPTS_DIR / "junie-acp-client.py").read_text(encoding="utf-8")

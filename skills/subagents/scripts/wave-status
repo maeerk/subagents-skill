@@ -2,6 +2,9 @@
 """wave-status — wait-any, wait-all, and stall-flagging supervision for wave-launch lanes.
 
 Read-only supervisor: NEVER kills workers and NEVER writes .cancel files.
+While waiting, a lane that stalls is announced once on stderr. Waiting on a tag that was
+never launched exits 2 instead of blocking. A wait that ends on a capy lane whose local
+observer died, leaving the remote thread unaccounted for, exits 3.
 
 Usage:
   wave-status [tag ...] [--stall-minutes 10] [--json]
@@ -46,6 +49,94 @@ def parse_kv_file(path: pathlib.Path) -> dict:
     except OSError:
         pass
     return data
+
+
+def pid_alive(pid) -> str:
+    """Best-effort cross-platform liveness probe: alive/dead/unknown/missing."""
+    if pid in (None, ""):
+        return "missing"
+    try:
+        pid_i = int(pid)
+    except Exception:
+        return "unknown"
+    if pid_i <= 0:
+        return "unknown"
+    if os.name == "posix":
+        try:
+            os.kill(pid_i, 0)
+            return "alive"
+        except ProcessLookupError:
+            return "dead"
+        except PermissionError:
+            return "alive"
+        except Exception:
+            return "unknown"
+    try:
+        import subprocess
+        proc = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid_i}", "/FO", "CSV", "/NH"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return "unknown"
+        return "alive" if str(pid_i) in proc.stdout else "dead"
+    except Exception:
+        return "unknown"
+
+
+def load_lifecycle_journal(tag: str, stage_dir: pathlib.Path) -> dict:
+    path = stage_dir / f"subagent-{tag}.lock" / "journal.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {"state": "unknown", "unreadable": True}
+
+
+def lifecycle_snapshot(tag: str, stage_dir: pathlib.Path, engine: str, now: float) -> dict:
+    journal = load_lifecycle_journal(tag, stage_dir)
+    if not journal:
+        return {"present": False}
+    closeout_live = pid_alive(journal.get("closeoutPid"))
+    runner_live = pid_alive(journal.get("runnerPid"))
+    state = str(journal.get("state") or "unknown")
+    snap = {
+        "present": True,
+        "journalState": state,
+        "closeoutPid": journal.get("closeoutPid"),
+        "runnerPid": journal.get("runnerPid"),
+        "closeoutLiveness": closeout_live,
+        "runnerLiveness": runner_live,
+        "cancellation": journal.get("cancellation") or "not_requested",
+        "executionState": journal.get("execution") or "unknown",
+        "executionScope": journal.get("executionScope") or ("remote" if engine == "capy" else "local"),
+        "localObserverExited": journal.get("localObserverExited"),
+        "remoteStatus": journal.get("remoteStatus"),
+    }
+    if closeout_live == "alive" or runner_live == "alive":
+        snap["laneState"] = "orphaned" if closeout_live != "alive" and runner_live == "alive" else "running"
+        return snap
+    if closeout_live == "unknown" or runner_live == "unknown":
+        snap["laneState"] = "unknown"
+        return snap
+    age = now - float(journal.get("updatedAtUnix") or 0)
+    snap["ageSeconds"] = round(age, 1)
+    if state in ("completed", "released", "launch_failed"):
+        snap["laneState"] = "stale"
+    elif state in ("prepared", "launched") and age < 30:
+        snap["laneState"] = "running"
+    elif engine == "capy":
+        snap["laneState"] = "unknown"
+        snap["remoteUnknown"] = True
+    else:
+        snap["laneState"] = "dead"
+    return snap
 
 
 def load_index_latest(wave_index: pathlib.Path) -> dict:
@@ -118,8 +209,9 @@ def load_lane_meta(tag: str, stage_dir: pathlib.Path, index_map: dict) -> dict:
         }
 
     # Fallback: locate newest per-rid .meta.json or .done for this tag.
+    # Rids start with "r-", so "lane" does not pick up "lane-b"'s sentinel.
     done_candidates = sorted(
-        stage_dir.glob(f"subagent-{tag}-*.done"),
+        stage_dir.glob(f"subagent-{tag}-r-*.done"),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
@@ -139,6 +231,7 @@ def load_lane_meta(tag: str, stage_dir: pathlib.Path, index_map: dict) -> dict:
         }
 
     return {
+        "known": False,
         "rid": "",
         "tag": tag,
         "engine": "unknown",
@@ -162,6 +255,20 @@ def _file_stat(path_str: str):
         return None
 
 
+def truthy_text(value) -> bool:
+    return str(value).strip().lower() in ("1", "true", "yes", "y")
+
+
+def termination_object(cancellation: str, execution_state: str, execution_scope: str, local_observer_exited, remote_status):
+    return {
+        "cancellation": cancellation,
+        "execution": execution_state,
+        "executionScope": execution_scope or "local",
+        "localObserverExited": truthy_text(local_observer_exited),
+        "remoteStatus": remote_status,
+    }
+
+
 def inspect_lane(tag: str, stage_dir: pathlib.Path, index_map: dict, stall_minutes: float, now: float, growth_tracker: dict) -> dict:
     meta = load_lane_meta(tag, stage_dir, index_map)
     rid = str(meta.get("rid") or "")
@@ -178,10 +285,10 @@ def inspect_lane(tag: str, stage_dir: pathlib.Path, index_map: dict, stall_minut
         started_ts = None
 
     done_path = pathlib.Path(done_str) if done_str else None
-    done_exists = bool(done_path and done_path.is_file())
+    # The sentinel exists for an instant before its content does; without an rc it is not done yet.
+    kv = parse_kv_file(done_path) if done_path and done_path.is_file() else {}
 
-    if done_exists:
-        kv = parse_kv_file(done_path)
+    if kv.get("rc"):
         rid = kv.get("rid") or rid
         rc = kv.get("rc")
         closeout = kv.get("closeout")
@@ -189,6 +296,11 @@ def inspect_lane(tag: str, stage_dir: pathlib.Path, index_map: dict, stall_minut
         timeout_hit = kv.get("timeout_hit") == "yes"
         report_str = kv.get("report") or report_str
         report_source = kv.get("report_source") or "none"
+        cancellation = kv.get("cancellation") or "not_requested"
+        execution_state = kv.get("execution_state") or "unknown"
+        remote_status = kv.get("remote_status") or None
+        execution_scope = kv.get("execution_scope") or ("remote" if engine == "capy" else "local")
+        local_observer_exited = kv.get("local_observer_exited") or "yes"
         export_str = kv.get("export") or export_str
         log_str = kv.get("log") or log_str
         done_stat = _file_stat(str(done_path))
@@ -208,6 +320,10 @@ def inspect_lane(tag: str, stage_dir: pathlib.Path, index_map: dict, stall_minut
             "closeout": closeout,
             "quotaRefused": quota_refused,
             "timeoutHit": timeout_hit,
+            "cancellation": cancellation,
+            "executionState": execution_state,
+            "remoteStatus": remote_status,
+            "termination": termination_object(cancellation, execution_state, execution_scope, local_observer_exited, remote_status),
             "report": report_str,
             "reportSource": report_source,
             "donePath": str(done_path),
@@ -215,8 +331,13 @@ def inspect_lane(tag: str, stage_dir: pathlib.Path, index_map: dict, stall_minut
             "exportPath": export_str,
         }
 
+    lifecycle = lifecycle_snapshot(tag, stage_dir, engine, now)
+
     # Running (no .done sentinel yet): evaluate elapsed and stall status strictly read-only.
-    log_stat = _file_stat(log_str)
+    # wave-launch.ps1 keeps live stderr in <log>.err until the worker exits.
+    log_paths = (log_str, f"{log_str}.err") if log_str else ()
+    log_stats = [st for st in map(_file_stat, log_paths) if st and st[0] > 0]
+    log_stat = (sum(st[0] for st in log_stats), max(st[1] for st in log_stats)) if log_stats else None
     exp_stat = _file_stat(export_str)
     cur_sizes = (
         log_stat[0] if log_stat else -1,
@@ -241,7 +362,19 @@ def inspect_lane(tag: str, stage_dir: pathlib.Path, index_map: dict, stall_minut
 
     elapsed_s = max(0.0, now - started_ts) if started_ts is not None else 0.0
     idle_s = max(0.0, now - last_growth_ts)
-    is_stalled = idle_s >= (stall_minutes * 60.0)
+    known = meta.get("known", True)
+    is_stalled = known and idle_s >= (stall_minutes * 60.0)
+    base_state = "unknown" if not known else "stalled" if is_stalled else "running"
+    lane_state = base_state
+    if lifecycle.get("present"):
+        journal_state = lifecycle.get("laneState")
+        if journal_state in ("dead", "orphaned", "unknown", "stale"):
+            lane_state = journal_state
+            is_stalled = False
+        elif journal_state == "running" and known and is_stalled:
+            lane_state = "stalled"
+        elif journal_state == "running":
+            lane_state = "running"
     return {
         "tag": tag,
         "rid": rid,
@@ -250,12 +383,26 @@ def inspect_lane(tag: str, stage_dir: pathlib.Path, index_map: dict, stall_minut
         "elapsedSeconds": round(elapsed_s, 1),
         "elapsed": fmt_elapsed(elapsed_s),
         "idleSeconds": round(idle_s, 1),
-        "state": "stalled" if is_stalled else "running",
+        "state": lane_state,
         "stalled": is_stalled,
+        "known": known,
+        # the local observer is gone but the cloud thread may not be: no sentinel is coming
+        "remoteUnknown": lane_state == "unknown" and bool(lifecycle.get("remoteUnknown")),
         "rc": None,
         "closeout": None,
         "quotaRefused": False,
         "timeoutHit": False,
+        "cancellation": lifecycle.get("cancellation", "not_requested"),
+        "executionState": lifecycle.get("executionState", "unknown"),
+        "remoteStatus": lifecycle.get("remoteStatus"),
+        "termination": termination_object(
+            lifecycle.get("cancellation", "not_requested"),
+            lifecycle.get("executionState", "unknown"),
+            lifecycle.get("executionScope", "remote" if engine == "capy" else "local"),
+            lifecycle.get("localObserverExited", False),
+            lifecycle.get("remoteStatus"),
+        ),
+        "lifecycle": lifecycle,
         "report": "",
         "reportSource": None,
         "donePath": done_str,
@@ -272,8 +419,21 @@ def format_lane_line(lane: dict) -> str:
     )
     if lane["state"] in ("done", "quota_refused"):
         report = lane.get("report") or "-"
-        return f"{base} rc={lane['rc']} report={report}"
+        cancellation = lane.get("cancellation") or "not_requested"
+        return f"{base} rc={lane['rc']} cancellation={cancellation} report={report}"
+    if lane["state"] in ("dead", "stale"):
+        return f"{base} rc=- lifecycle={lane['state']}"
     return base
+
+
+def report_remote_unknown(mode: str, lanes: list) -> int:
+    """Exit 3 when a wait ended on a lane whose remote thread cannot be accounted for."""
+    if mode == "status":
+        return 0
+    lost = [l["tag"] for l in lanes if l.get("remoteUnknown")]
+    for tag in lost:
+        print(f"lane {tag}: local observer exited, remote state unknown (the capy thread may still be running)", file=sys.stderr)
+    return 3 if lost else 0
 
 
 def main() -> int:
@@ -306,25 +466,39 @@ def main() -> int:
         return 2
 
     growth_tracker = {}
+    announced = set()
     finished_tag = None
     while True:
         now = time.time()
         index_map = load_index_latest(wave_index)
         lanes = [inspect_lane(t, stage_dir, index_map, args.stall_minutes, now, growth_tracker) for t in tags]
-        done_lanes = [l for l in lanes if l["state"] in ("done", "quota_refused")]
+        done_lanes = [l for l in lanes if l["state"] in ("done", "quota_refused", "dead", "stale")]
 
         if mode == "status":
             break
-        if mode == "wait-any" and done_lanes:
-            finished_tag = done_lanes[0]["tag"]
-            lanes = [done_lanes[0]]
+        unknown = [l["tag"] for l in lanes if not l.get("known", True)]
+        if unknown:
+            print(f"unknown lane tag(s): {', '.join(unknown)}", file=sys.stderr)
+            return 2
+        orphaned_remote = [l for l in lanes if l.get("remoteUnknown")]
+        if mode == "wait-any" and (done_lanes or orphaned_remote):
+            lanes = [(done_lanes or orphaned_remote)[0]]
+            if done_lanes:
+                finished_tag = lanes[0]["tag"]
             break
-        if mode == "wait-all" and len(done_lanes) == len(lanes):
+        if mode == "wait-all" and len(done_lanes) + len(orphaned_remote) == len(lanes):
             break
+        for lane in lanes:
+            if not lane["stalled"]:
+                announced.discard(lane["tag"])
+            elif lane["tag"] not in announced:
+                announced.add(lane["tag"])
+                print(f"{format_lane_line(lane)} idle={fmt_elapsed(lane['idleSeconds'])} (still waiting)", file=sys.stderr, flush=True)
         time.sleep(args.poll_interval)
 
     generated_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     if args.json:
+        exit_code = report_remote_unknown(mode, lanes)
         print(json.dumps({
             "generatedAt": generated_at,
             "mode": mode,
@@ -332,13 +506,13 @@ def main() -> int:
             "finishedTag": finished_tag,
             "lanes": lanes,
         }, indent=2))
-        return 0
+        return exit_code
 
     for lane in lanes:
         print(format_lane_line(lane))
     if not lanes:
         print("no active or completed lanes found")
-    return 0
+    return report_remote_unknown(mode, lanes)
 
 
 if __name__ == "__main__":

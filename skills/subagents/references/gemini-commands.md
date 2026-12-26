@@ -2,6 +2,10 @@
 
 This file records behavior verified live against `agy` **1.5.19** on macOS. The client is intentionally compatible with agy 1.5.15+ but treats live capabilities as authoritative.
 
+## Normalized security input
+
+Execution commands accept `--security-profile read-only|workspace-write|strict-review|unrestricted`, optional `--security-execution none|sandboxed|unrestricted|any`, or `--security-json '<object>'`. Every execution needs one of these or an explicit `-p`; nothing is assumed. These normalized options are mutually exclusive with explicit legacy `-p/--permission`; the adapter resolves them before provider startup and either uses the native translation or exits 2 without creating a worker. The export's `security` object records the enforcement evidence. This does not make a git worktree a sandbox; see `../SKILL.md` for the external-boundary requirement.
+
 ## Transport Lifecycle (`agy acp`)
 
 `scripts/gemini-acp-client.py` starts `agy acp` as a child process and speaks newline-delimited JSON-RPC 2.0 over stdio using `protocolVersion: 1`:

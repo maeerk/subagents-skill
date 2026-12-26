@@ -29,6 +29,12 @@ import urllib.request
 from typing import Any, Iterator
 
 try:
+    import security_policy
+except ModuleNotFoundError:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import security_policy
+
+try:
     import fcntl
 except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
@@ -59,7 +65,7 @@ PERMISSION_MODE_MAP = {
 
 
 def resolve_permission_mode(raw: str) -> str:
-    key = (raw or DEFAULT_PERMISSION_MODE).strip().lower()
+    key = (raw or "").strip().lower()  # an explicit empty value must fail, not become auto
     if key not in PERMISSION_MODE_MAP:
         valid = ", ".join(sorted(PERMISSION_MODE_MAP))
         raise AcpError(f"Invalid permission mode '{raw}'. Expected one of: {valid}")
@@ -868,7 +874,9 @@ Commands:
 Options (for ephemeral, run, continue, new, resume):
   -m, --model <model>            Model to use (default: {default_model})
   -p, --permission-mode <mode>   Mode: auto|read-only|ask|plan|accept-edits|smart|bypass|dangerous
-                                 (default: {default_perm})
+                                 (required unless --security-profile is given; no default)
+  --security-profile <name>      read-only|workspace-write|strict-review|unrestricted
+                                 (instead of -p; see also --security-execution)
   -t, --tag <name>               Named persistent session slot within the workspace
   -f, --prompt-file <file>       Load prompt text from a file instead of argument
   -C, --cwd <dir>                Run inside <dir> (session is pinned per canonical dir)
@@ -886,7 +894,7 @@ Options (for ephemeral, run, continue, new, resume):
 Environment Variables:
   DEVIN_BIN                      Explicit path to devin executable
   DEVIN_MODEL                    Default model (fallback: swe-2-1-max)
-  DEVIN_PERMISSION_MODE          Default permission mode (fallback: auto)
+  DEVIN_PERMISSION_MODE          Permission mode used when -p is omitted
   DEVIN_VERBOSITY                Default verbosity level 0-3 (fallback: 0)
   DEVIN_PROCESS_MODEL            Default ACP process model (daemon|in-process)
   DEVIN_SESSION_ID               Override pinned session ID externally (when --tag unset)
@@ -934,7 +942,11 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any], list[str]]:
     opts: dict[str, Any] = {
         "model": (os.environ.get("DEVIN_MODEL") or "").strip() or "swe-2-1-max",
         "model_explicit": False,
-        "permission_mode": (os.environ.get("DEVIN_PERMISSION_MODE") or "").strip() or DEFAULT_PERMISSION_MODE,
+        "permission_mode": None,
+        "security_profile": None,
+        "security_execution": None,
+        "security_json": None,
+        "security_resolution": None,
         "tag": "",
         "prompt_file": "",
         "cwd": "",
@@ -978,6 +990,27 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any], list[str]]:
             opts["permission_mode"] = rest[i]
         elif arg.startswith("--permission-mode=") or arg.startswith("--permission="):
             opts["permission_mode"] = arg.split("=", 1)[1]
+        elif arg == "--security-profile":
+            i += 1
+            if i >= len(rest):
+                raise AcpError("--security-profile requires a profile name.")
+            opts["security_profile"] = rest[i]
+        elif arg.startswith("--security-profile="):
+            opts["security_profile"] = arg.split("=", 1)[1]
+        elif arg == "--security-execution":
+            i += 1
+            if i >= len(rest):
+                raise AcpError("--security-execution requires none, sandboxed, or unrestricted.")
+            opts["security_execution"] = rest[i]
+        elif arg.startswith("--security-execution="):
+            opts["security_execution"] = arg.split("=", 1)[1]
+        elif arg == "--security-json":
+            i += 1
+            if i >= len(rest):
+                raise AcpError("--security-json requires a JSON object.")
+            opts["security_json"] = rest[i]
+        elif arg.startswith("--security-json="):
+            opts["security_json"] = arg.split("=", 1)[1]
         elif arg in ("-t", "--tag"):
             i += 1
             if i >= len(rest):
@@ -1058,6 +1091,19 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any], list[str]]:
         i += 1
 
     if cmd in ("ephemeral", "run", "continue", "new", "resume"):
+        try:
+            sec_res, perm = security_policy.resolve_adapter_security(
+                "devin",
+                permission_mode=opts.get("permission_mode"),
+                security_profile=opts.get("security_profile"),
+                security_execution=opts.get("security_execution"),
+                security_json=opts.get("security_json"),
+                cwd=opts.get("cwd") or os.getcwd(),
+            )
+        except security_policy.SecurityPolicyError as exc:
+            raise AcpError(str(exc)) from exc
+        opts["security_resolution"] = sec_res
+        opts["permission_mode"] = perm
         resolve_permission_mode(str(opts["permission_mode"]))
 
     return cmd, opts, positional
@@ -1307,6 +1353,11 @@ def handle_turn(
             "turnEndedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
 
+        security_policy.attach_security(
+            payload,
+            opts.get("security_resolution"),
+            legacy_permission=str(opts.get("permission_mode") or ""),
+        )
         if opts["json_out"]:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
 
@@ -1341,6 +1392,11 @@ def handle_turn(
                 "exitCode": 128 + sig,
                 "interrupted": True,
             }
+            security_policy.attach_security(
+                partial,
+                opts.get("security_resolution"),
+                legacy_permission=str(opts.get("permission_mode") or ""),
+            )
             export_dest = (
                 pathlib.Path(opts["export_path"])
                 if opts["export_path"]
@@ -1455,6 +1511,8 @@ def _normalize_devin_quota(raw_resp: dict[str, Any], fetched_at: str, include_ra
             reset_unix: int | None = int(raw_reset) if raw_reset is not None else None
         except (TypeError, ValueError):
             reset_unix = None
+        if rem is None and reset_unix:
+            rem = 0  # the service omits zero values: an empty window arrives as a reset time only
         if isinstance(rem, (int, float)):
             rem_f = round(float(rem), 1)
             used_f = round(max(0.0, 100.0 - rem_f), 1)

@@ -18,6 +18,12 @@ import pathlib
 import subprocess
 import sys
 
+try:
+    import security_policy
+except ModuleNotFoundError:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import security_policy
+
 ENGINES = {
     "claude": ("claude-client.py", True),
     "codex": ("codex-client.py", False),
@@ -279,23 +285,89 @@ def _parse_as_of_date(as_of):
 
 def _recommended_permission(cap, require):
     if require == "read-only":
-        return "auto" if not cap["autoWrites"] else "read-only"
+        # The router reports the native translation as legacy-compatible metadata, but
+        # callers should pass the normalized profile; execution adapters enforce it.
+        return "read-only"
     if require == "write":
         return "accept-edits" if not cap["autoWrites"] else "auto"
     return "auto"
 
 
 def _perm_suffix(cap, require):
-    if require == "read-only" and cap["autoWrites"]:
-        return "; pass -p read-only (-p auto writes)"
+    if require == "read-only":
+        return "; request --security-profile read-only (routing advice only; execution layer enforces)"
     if require == "write" and not cap["autoWrites"]:
         return "; pass -p accept-edits (-p auto is read-only)"
     return ""
 
 
-def recommend_lanes(ordered, windows_out, *, size="medium", require=None, proprietary=False, as_of=None):
+def normalized_security_advisory(engine, require, resolver=None):
+    """Return advisory-only normalized-security metadata for a routing requirement."""
+    if require != "read-only":
+        return {
+            "recommendedSecurityProfile": None,
+            "securityEnforcement": None,
+            "securityNotes": "no normalized security requirement requested; routing does not enforce security",
+        }
+    try:
+        if resolver is not None:
+            res = resolver(engine, "read-only")
+        else:
+            res = security_policy.resolve_security(engine, profile="read-only")
+    except Exception as exc:
+        return {
+            "supported": False,
+            "errors": [str(exc)],
+            "recommendedSecurityProfile": "read-only",
+            "securityEnforcement": "unsupported",
+            "securityNotes": str(exc),
+        }
+    dim = ((res.get("dimensions") or {}).get("writeAccess") or {})
+    return {
+        "supported": bool(res.get("supported")),
+        "errors": res.get("errors") or [],
+        "nativePermission": res.get("nativePermission"),
+        "recommendedSecurityProfile": "read-only",
+        "securityEnforcement": dim.get("level"),
+        "securityMechanism": dim.get("mechanism"),
+        "securityNotes": dim.get("notes") or "normalized profile advisory; execution layer must enforce or reject",
+    }
+
+
+def _usable_rows(eng, payload, rows, now):
+    """Drop windows that say nothing about this lane's current headroom.
+
+    Returns (rows, expired); expired means a window that already reset leaves the lane's
+    headroom unknown, so a cached percentage must not be ranked as if it were live.
+    """
+    if eng == "gemini":
+        # Antigravity's Claude/GPT pool is metered separately from the recommended gemini models.
+        rows = [r for r in rows if not str(r.get("window") or "").startswith("claude-gpt:")]
+    resets = {w.get("name"): reset_unix_of(w) for w in payload.get("windows") or [] if isinstance(w, dict)}
+    live, dropped = [], []
+    for row in rows:
+        reset = reset_unix_of(row) or resets.get(row.get("window"))
+        (dropped if reset and reset <= now else live).append(row)
+    lost_long = any(r.get("windowClass") == "long" for r in dropped)
+    has_long = any(r.get("windowClass") == "long" for r in live)
+    return live, bool(dropped) and (not live or (lost_long and not has_long))
+
+
+def _reading_age_note(eng, payload, now):
+    """Say how old a cached reading is once it is over an hour old."""
+    fetched = reset_unix_of({"resetAt": payload.get("fetchedAt")})
+    if not fetched or now - fetched < 3600:
+        return ""
+    hint = "; use --refresh" if ENGINES[eng][1] else ""
+    return f"reading {(now - fetched) / 3600:.0f}h old{hint}"
+
+
+def recommend_lanes(ordered, windows_out, *, size="medium", require=None, proprietary=False, as_of=None, now=None, security_resolver=None):
     """Rank subagent lanes using live quota payloads and verified safety constraints."""
     as_of_date = _parse_as_of_date(as_of)
+    if now is None:
+        midnight = datetime.datetime.combine(as_of_date, datetime.time(), tzinfo=datetime.timezone.utc)
+        now = midnight.timestamp() if as_of else datetime.datetime.now(datetime.timezone.utc).timestamp()
     by_engine = {}
     for row in windows_out:
         by_engine.setdefault(row["provider"], []).append(row)
@@ -304,15 +376,19 @@ def recommend_lanes(ordered, windows_out, *, size="medium", require=None, propri
     sub_items = []
     unknown_items = []
     excluded = []
+    security_rows = {}
 
     for eng, payload in ordered.items():
         cap = LANE_CAPABILITIES.get(eng)
         if not cap:
             continue
-        if require == "read-only" and not cap["supportsReadOnly"]:
+        security_rows[eng] = normalized_security_advisory(eng, require, resolver=security_resolver)
+        sec = security_rows[eng]
+        if require == "read-only" and not sec.get("supported"):
+            detail = "; ".join(sec.get("errors") or [sec.get("securityNotes") or "unsupported normalized read-only profile"])
             excluded.append({
                 "provider": eng,
-                "reason": f"excluded: {eng} ignores -p and always has full disk access on paired dock",
+                "reason": f"excluded: {eng} cannot satisfy normalized read-only profile ({detail})",
             })
             continue
         if proprietary and not cap["proprietarySafe"]:
@@ -327,9 +403,13 @@ def recommend_lanes(ordered, windows_out, *, size="medium", require=None, propri
         model = cap["models"][size]
         perm = _recommended_permission(cap, require)
         perm_note = _perm_suffix(cap, require)
-        rows = by_engine.get(eng, [])
+        rows, expired = _usable_rows(eng, payload, by_engine.get(eng, []), now)
         avail = bool(payload.get("available"))
         detail = short_reason(payload.get("reason") or payload.get("error") or payload.get("note") or "probe failed", 52)
+        if expired:
+            rows, avail = [], False
+            detail = "cached reading expired" + ("; use --refresh" if ENGINES[eng][1] else "")
+        age_note = _reading_age_note(eng, payload, now)
 
         rem_vals = [float(r["remainingPercent"]) for r in rows if isinstance(r.get("remainingPercent"), (int, float))]
         min_rem = min(rem_vals) if rem_vals else None
@@ -339,6 +419,21 @@ def recommend_lanes(ordered, windows_out, *, size="medium", require=None, propri
             if r.get("windowClass") == "long" and isinstance(r.get("dailyBudgetPercent"), (int, float))
         ]
         daily_budget = min(long_budgets) if long_budgets else None
+
+        if eng == "devin" and avail and min_rem is not None and min_rem <= 0:
+            # The free swe throttle is separate from these windows, so leave the choice to the caller.
+            used_up = ", ".join(str(r.get("window")) for r in rows if r.get("remainingPercent") is not None and r["remainingPercent"] <= 0)
+            unknown_items.append({
+                "_sort": (2, eng),
+                "provider": eng,
+                "model": model,
+                "tier": "free",
+                "recommendedPermission": perm,
+                "headroomPercent": 0.0,
+                "quotaKnown": True,
+                "reason": f"{used_up} quota used up; free swe models may still work (separate throttle){perm_note}",
+            })
+            continue
 
         if min_rem is not None and min_rem <= 0:
             excluded.append({
@@ -391,18 +486,19 @@ def recommend_lanes(ordered, windows_out, *, size="medium", require=None, propri
             if eng == "opencode":
                 byok = payload.get("byokFreeRoutes") or []
                 zen_ok = bool(payload.get("zenAvailable"))
+                freeai_ok = "freeai" in byok  # kilo is configured but not operational; see opencode-commands.md
                 if payload.get("limitReached") and not byok:
                     excluded.append({
                         "provider": eng,
                         "reason": "excluded: opencode Zen free cap reached and no free BYOK routes configured",
                     })
                     continue
-                if avail and (zen_ok or byok):
+                if avail and (zen_ok or freeai_ok):
                     if zen_ok:
                         route_desc = "free Zen rotating model"
                     else:
-                        model = "freeai/auto/coding:free" if "freeai" in byok else f"{byok[0]}/auto"
-                        route_desc = f"Zen capped; free BYOK fallback ({','.join(str(x) for x in byok)})"
+                        model = "freeai/auto/coding:free"
+                        route_desc = "Zen capped; free BYOK fallback (freeai)"
                     if size == "large":
                         route_desc += " — best for small/triage slices"
                     free_items.append({
@@ -420,6 +516,8 @@ def recommend_lanes(ordered, windows_out, *, size="medium", require=None, propri
                         "reason": f"{route_desc}{perm_note}",
                     })
                 else:
+                    if avail and byok:
+                        detail = f"Zen unavailable; {','.join(str(x) for x in byok)} fallback not operational"
                     unknown_items.append({
                         "_sort": (1, eng),
                         "provider": eng,
@@ -433,8 +531,10 @@ def recommend_lanes(ordered, windows_out, *, size="medium", require=None, propri
                 continue
 
             if eng == "devin":
+                if avail and min_rem is None:
+                    avail, detail = False, "no quota windows reported"
                 if avail:
-                    hr = f", {min_rem:.0f}% min window left" if min_rem is not None else ""
+                    hr = f", {min_rem:.0f}% min window left" + (f", {age_note}" if age_note else "")
                     free_items.append({
                         "_sort": (
                             0 if (require == "read-only" and not cap["autoWrites"]) else 1,
@@ -445,7 +545,7 @@ def recommend_lanes(ordered, windows_out, *, size="medium", require=None, propri
                         "model": model,
                         "tier": "free",
                         "recommendedPermission": perm,
-                        "headroomPercent": round(min_rem, 1) if min_rem is not None else None,
+                        "headroomPercent": round(min_rem, 1),
                         "quotaKnown": True,
                         "reason": f"free swe lane{hr}; cap swe-2-1-max at 1 concurrent lane (hidden -32010 throttle){perm_note}",
                     })
@@ -502,6 +602,8 @@ def recommend_lanes(ordered, windows_out, *, size="medium", require=None, propri
                 notes.append(f"tight headroom for {size}")
             elif min_rem < 25.0:
                 notes.append("below 25% reserve")
+            if age_note:
+                notes.append(age_note)
             sub_items.append({
                 "_sort": (
                     -min_rem,
@@ -537,6 +639,13 @@ def recommend_lanes(ordered, windows_out, *, size="medium", require=None, propri
     recommendations = []
     for rank, item in enumerate(free_items + sub_items + unknown_items, 1):
         clean = {k: v for k, v in item.items() if k != "_sort"}
+        sec = security_rows.get(clean["provider"]) or {}
+        for key in ("recommendedSecurityProfile", "securityEnforcement", "securityMechanism", "securityNotes"):
+            if key in sec:
+                clean[key] = sec[key]
+        if require == "read-only" and sec.get("nativePermission"):
+            clean["recommendedPermission"] = sec["nativePermission"]
+        clean["securityEnforcementOwner"] = "execution-layer"
         clean["rank"] = rank
         recommendations.append(clean)
 
@@ -546,6 +655,7 @@ def recommend_lanes(ordered, windows_out, *, size="medium", require=None, propri
             "require": require,
             "proprietary": bool(proprietary),
             "asOf": as_of_date.isoformat(),
+            "securityEnforcementOwner": "execution-layer",
         },
         "recommendations": recommendations,
         "excluded": excluded,
@@ -561,11 +671,12 @@ def print_recommendations(rec_data):
         flags.append("proprietary=yes")
     flags.append(f"asOf={q['asOf']}")
     print(f"Recommended lanes ({', '.join(flags)}):")
-    print(f"{'#':<3} {'lane (model)':<38} {'-p':<13} {'tier':<13} {'reason'}")
+    print(f"{'#':<3} {'lane (model)':<38} {'security':<13} {'tier':<13} {'reason'}")
     print("-" * 108)
     for r in rec_data["recommendations"]:
         lane = f"{r['provider']} ({r['model']})"
-        print(f"{r['rank']:<3} {lane:<38} {r['recommendedPermission']:<13} {r['tier']:<13} {r['reason']}")
+        sec_cell = r.get("recommendedSecurityProfile") or f"-p {r['recommendedPermission']}"
+        print(f"{r['rank']:<3} {lane:<38} {sec_cell:<13} {r['tier']:<13} {r['reason']}")
     if not rec_data["recommendations"]:
         print("(no eligible lanes matched filters)")
     if rec_data["excluded"]:
@@ -646,6 +757,7 @@ def main():
                 require=args.require,
                 proprietary=args.proprietary,
                 as_of=args.as_of,
+                now=None if args.as_of else now,
             )
         except ValueError as exc:
             print(f"invalid --as-of date: {exc} (expected YYYY-MM-DD)", file=sys.stderr)

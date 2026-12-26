@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""wave-lifecycle — atomic lane dispatch locks, journals, and best-effort liveness.
+
+The helper is deliberately conservative: unknown liveness is reported as unknown and
+never treated as proof that a duplicate launch is safe.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, Optional
+
+
+def default_stage_dir() -> pathlib.Path:
+    override = (os.environ.get("SUBAGENTS_STAGE_DIR") or "").strip()
+    if override:
+        return pathlib.Path(override)
+    if os.name == "posix":
+        return pathlib.Path("/tmp")
+    return pathlib.Path(tempfile.gettempdir())
+
+
+def lock_dir(stage_dir: pathlib.Path, tag: str) -> pathlib.Path:
+    return stage_dir / f"subagent-{tag}.lock"
+
+
+def journal_path(lock: pathlib.Path) -> pathlib.Path:
+    return lock / "journal.json"
+
+
+def atomic_write(path: pathlib.Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_journal(lock: pathlib.Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(journal_path(lock).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_journal(lock: pathlib.Path, journal: Dict[str, Any]) -> None:
+    journal["updatedAtUnix"] = time.time()
+    atomic_write(journal_path(lock), json.dumps(journal, indent=2, sort_keys=True) + "\n")
+
+
+def pid_alive(pid: Any) -> str:
+    """Return alive/dead/unknown. PID reuse means this is evidence, not identity proof."""
+    try:
+        pid_i = int(pid)
+    except Exception:
+        return "unknown"
+    if pid_i <= 0:
+        return "unknown"
+    if os.name == "posix":
+        try:
+            os.kill(pid_i, 0)
+            return "alive"
+        except ProcessLookupError:
+            return "dead"
+        except PermissionError:
+            return "alive"
+        except Exception:
+            return "unknown"
+    # Windows: os.kill(pid, 0) is not a portable existence probe. tasklist is
+    # intentionally best-effort; failure is unknown rather than dead.
+    try:
+        proc = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid_i}", "/FO", "CSV", "/NH"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return "unknown"
+        return "alive" if str(pid_i) in proc.stdout else "dead"
+    except Exception:
+        return "unknown"
+
+
+def inspect_lock(stage_dir: pathlib.Path, tag: str, engine: str = "") -> Dict[str, Any]:
+    lock = lock_dir(stage_dir, tag)
+    out: Dict[str, Any] = {
+        "tag": tag,
+        "lockPath": str(lock),
+        "exists": lock.exists(),
+        "active": False,
+        "stale": False,
+        "unknown": False,
+        "orphaned": False,
+        "state": "absent",
+    }
+    if not lock.exists():
+        return out
+    journal = load_journal(lock)
+    out["journal"] = journal
+    engine = str(journal.get("engine") or engine)
+    state = str(journal.get("state") or "unknown")
+    out["state"] = state
+    closeout_pid = journal.get("closeoutPid")
+    runner_pid = journal.get("runnerPid")
+    closeout_live = pid_alive(closeout_pid) if closeout_pid else "missing"
+    runner_live = pid_alive(runner_pid) if runner_pid else "missing"
+    out["closeoutPid"] = closeout_pid
+    out["runnerPid"] = runner_pid
+    out["closeoutLiveness"] = closeout_live
+    out["runnerLiveness"] = runner_live
+
+    if state in ("completed", "released"):
+        out["stale"] = True
+        return out
+    if closeout_live == "alive" or runner_live == "alive":
+        out["active"] = True
+        out["orphaned"] = closeout_live != "alive" and runner_live == "alive"
+        return out
+    if closeout_live == "unknown" or runner_live == "unknown":
+        out["unknown"] = True
+        out["active"] = True  # fail closed: unknown is not reusable
+        return out
+
+    age = time.time() - float(journal.get("updatedAtUnix") or 0)
+    out["ageSeconds"] = round(age, 1)
+    # prepared/launched may legitimately have no PID for a short spawn race.
+    if state in ("prepared", "launched") and age < 30:
+        out["active"] = True
+        return out
+    # Capy execution is remote. A dead local observer is not evidence that the
+    # cloud thread stopped, so a nonterminal capy lock is never auto-reclaimed.
+    if engine == "capy" and state not in ("completed", "released", "launch_failed"):
+        out["unknown"] = True
+        out["active"] = True
+        out["remoteUnknown"] = True
+        return out
+    out["stale"] = True
+    return out
+
+
+@contextlib.contextmanager
+def acquisition_mutex(stage: pathlib.Path):
+    """Serialize inspect/reclaim/create acquisition critical sections.
+
+    The byte-range/file lock is released by the OS even if the acquirer crashes, unlike
+    a lock directory whose owner died before removing it. Platforms without fcntl or
+    msvcrt fall back to the lane mkdir race check (still atomic, just less serialized).
+    """
+    stage.mkdir(parents=True, exist_ok=True)
+    path = stage / ".wave-lifecycle-acquire.mutex"
+    fh = None
+    try:
+        fh = open(path, "a+b")
+        try:
+            import fcntl  # type: ignore
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except ImportError:
+            try:
+                import msvcrt  # type: ignore
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write(b"\0")
+                    fh.flush()
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            except ImportError:
+                pass
+        yield
+    finally:
+        if fh is not None:
+            try:
+                try:
+                    import fcntl  # type: ignore
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except ImportError:
+                    try:
+                        import msvcrt  # type: ignore
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    except ImportError:
+                        pass
+            except Exception:
+                pass
+            fh.close()
+
+
+def cmd_acquire(args) -> int:
+    stage = pathlib.Path(args.stage_dir)
+    lock = lock_dir(stage, args.tag)
+    # The inspect/reclaim/create sequence is serialized by an OS-released mutex. Without
+    # it, one acquirer can reclaim a stale lock while another observes the temporary
+    # absence and wins with a fresh rid, losing the write-ahead dispatch identity.
+    with acquisition_mutex(stage):
+        existing = inspect_lock(stage, args.tag, engine=args.engine)
+        reused_rid = ""
+        if existing["exists"]:
+            if existing["active"] or existing["unknown"]:
+                print(json.dumps({"acquired": False, "reason": "active-or-unknown lane lock", "inspect": existing}, indent=2))
+                return 1
+            journal = existing.get("journal") or {}
+            # A write-ahead prepared dispatch may be retried with its original rid. That
+            # lets remote providers derive stable idempotency keys for the same logical dispatch.
+            if (not args.no_reuse) and journal.get("state") == "prepared" and journal.get("rid") and not journal.get("closeoutPid") and not journal.get("runnerPid"):
+                reused_rid = str(journal["rid"])
+            # Reclaim by an atomic rename, never by rmtree-in-place. rmtree-in-place lets
+            # destructive cleanup race with a legitimate owner outside this helper.
+            reclaim = stage / f".{lock.name}.reclaim-{os.getpid()}-{time.time_ns()}"
+            try:
+                os.rename(lock, reclaim)
+            except FileNotFoundError:
+                print(json.dumps({"acquired": False, "reason": "lane lock changed during stale reclamation", "lockPath": str(lock)}, indent=2))
+                return 1
+            except OSError as exc:
+                print(json.dumps({"acquired": False, "reason": f"cannot reclaim stale lane lock: {exc}", "lockPath": str(lock)}, indent=2))
+                return 1
+            try:
+                if reclaim.is_dir():
+                    shutil.rmtree(reclaim)
+                else:
+                    reclaim.unlink(missing_ok=True)
+            except OSError:
+                # The rename already removed the stale lock from the live path; a leftover
+                # uniquely named reclaim directory is harmless diagnostic debris.
+                pass
+        try:
+            os.mkdir(lock)
+        except FileExistsError:
+            print(json.dumps({"acquired": False, "reason": "lane lock acquisition race", "lockPath": str(lock)}, indent=2))
+            return 1
+        rid = reused_rid or args.rid
+        journal = {
+            "version": 1,
+            "rid": rid,
+            "tag": args.tag,
+            "engine": args.engine,
+            "state": "prepared",
+            "createdAtUnix": time.time(),
+            "closeoutPid": None,
+            "runnerPid": None,
+            "cancellation": "not_requested",
+            "execution": "unknown",
+        }
+        write_journal(lock, journal)
+        print(json.dumps({"acquired": True, "rid": rid, "reusedRid": bool(reused_rid), "lockPath": str(lock)}, indent=2))
+        return 0
+
+def cmd_claim(args) -> int:
+    """Atomically claim a prepared dispatch for exactly one closeout process."""
+    stage = pathlib.Path(args.stage_dir)
+    lock = lock_dir(stage, args.tag)
+    with acquisition_mutex(stage):
+        journal = load_journal(lock)
+        if not journal:
+            print(f"no lifecycle journal for tag {args.tag}", file=sys.stderr)
+            return 2
+        if journal.get("rid") != args.rid:
+            print(f"lifecycle journal rid mismatch for tag {args.tag}", file=sys.stderr)
+            return 2
+        if journal.get("state") != "prepared":
+            print(json.dumps({"claimed": False, "reason": "dispatch already claimed", "state": journal.get("state")}, indent=2))
+            return 1
+        journal["state"] = "launched"
+        journal["closeoutPid"] = args.closeout_pid
+        write_journal(lock, journal)
+        print(json.dumps({"claimed": True, "journal": journal}, indent=2))
+        return 0
+
+
+def cmd_record(args) -> int:
+    stage = pathlib.Path(args.stage_dir)
+    lock = lock_dir(stage, args.tag)
+    journal = load_journal(lock)
+    if not journal:
+        print(f"no lifecycle journal for tag {args.tag}", file=sys.stderr)
+        return 2
+    if args.rid and journal.get("rid") != args.rid:
+        print(f"lifecycle journal rid mismatch for tag {args.tag}", file=sys.stderr)
+        return 2
+    for key, value in (
+        ("state", args.state),
+        ("closeoutPid", args.closeout_pid),
+        ("runnerPid", args.runner_pid),
+        ("cancellation", args.cancellation),
+        ("execution", args.execution),
+        ("remoteStatus", args.remote_status),
+        ("executionScope", args.execution_scope),
+        ("localObserverExited", args.local_observer_exited),
+        ("export", args.export),
+        ("done", args.done),
+    ):
+        if value is not None:
+            journal[key] = value
+    write_journal(lock, journal)
+    print(json.dumps({"recorded": True, "journal": journal}, indent=2))
+    return 0
+
+
+def cmd_release(args) -> int:
+    stage = pathlib.Path(args.stage_dir)
+    lock = lock_dir(stage, args.tag)
+    journal = load_journal(lock)
+    if journal and args.rid and journal.get("rid") != args.rid:
+        print(f"refusing to release lifecycle lock for a different rid (tag {args.tag})", file=sys.stderr)
+        return 2
+    if lock.exists():
+        shutil.rmtree(lock)
+    print(json.dumps({"released": True, "tag": args.tag}, indent=2))
+    return 0
+
+
+def cmd_inspect(args) -> int:
+    out = inspect_lock(pathlib.Path(args.stage_dir), args.tag, engine=args.engine)
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Manage wave lane lifecycle locks/journals.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def common(p):
+        p.add_argument("--stage-dir", default=str(default_stage_dir()))
+        p.add_argument("--tag", required=True)
+        p.add_argument("--engine", default="")
+
+    sp = sub.add_parser("acquire")
+    common(sp)
+    sp.add_argument("--rid", required=True)
+    sp.add_argument("--no-reuse", action="store_true", help="do not reuse a never-launched prepared rid")
+    sp.set_defaults(func=cmd_acquire)
+
+    sp = sub.add_parser("claim")
+    common(sp)
+    sp.add_argument("--rid", required=True)
+    sp.add_argument("--closeout-pid", type=int, required=True)
+    sp.set_defaults(func=cmd_claim)
+
+    sp = sub.add_parser("record")
+    common(sp)
+    sp.add_argument("--rid")
+    sp.add_argument("--state")
+    sp.add_argument("--closeout-pid", type=int)
+    sp.add_argument("--runner-pid", type=int)
+    sp.add_argument("--cancellation")
+    sp.add_argument("--execution")
+    sp.add_argument("--remote-status")
+    sp.add_argument("--execution-scope")
+    sp.add_argument("--local-observer-exited")
+    sp.add_argument("--export")
+    sp.add_argument("--done")
+    sp.set_defaults(func=cmd_record)
+
+    sp = sub.add_parser("release")
+    common(sp)
+    sp.add_argument("--rid")
+    sp.set_defaults(func=cmd_release)
+
+    sp = sub.add_parser("inspect")
+    common(sp)
+    sp.set_defaults(func=cmd_inspect)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

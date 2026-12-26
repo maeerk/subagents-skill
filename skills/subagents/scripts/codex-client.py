@@ -29,6 +29,12 @@ import time
 from typing import Any, Iterator
 
 try:
+    import security_policy
+except ModuleNotFoundError:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import security_policy
+
+try:
     import fcntl
 except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
@@ -1172,9 +1178,12 @@ Options (for ephemeral, run, continue, new, resume):
   -E, --effort <level>           Model reasoning effort (commonly low|medium|high|xhigh|max;
                                  some models also expose ultra)
                                  (default: {default_effort}; alias: --reasoning-effort)
-  -p, --permission-mode <mode>   Mode: agent-full-access|workspace-write|agent|read-only|plan
-                                 (also accepts dangerous|bypass|accept-edits|smart|ask|auto)
-                                 (default: {default_perm})
+  -p, --permission-mode <mode>   Mode: auto|read-only|plan|workspace-write|agent|agent-full-access
+                                 (auto is read-only; also accepts ask|accept-edits|smart|
+                                 dangerous|bypass)
+                                 (required unless --security-profile is given; no default)
+  --security-profile <name>      read-only|workspace-write|strict-review|unrestricted
+                                 (instead of -p; see also --security-execution)
   -t, --tag <name>               Named persistent session slot within the workspace
   -f, --prompt-file <file>       Load prompt text from a file instead of argument
   -C, --cwd <dir>                Run inside <dir> (session is pinned per canonical dir)
@@ -1192,7 +1201,7 @@ Environment Variables:
   CODEX_BIN / CODEX_PATH         Explicit path to codex executable
   CODEX_MODEL                    Default model (fallback: {DEFAULT_MODEL})
   CODEX_REASONING_EFFORT         Default reasoning effort (fallback: {DEFAULT_EFFORT})
-  CODEX_PERMISSION_MODE          Default permission mode (fallback: {DEFAULT_PERMISSION_MODE})
+  CODEX_PERMISSION_MODE          Permission mode used when -p is omitted
   CODEX_PROCESS_MODEL            Default process model: in-process|daemon
   CODEX_VERBOSITY                Default verbosity level 0-3 (fallback: 0)
   CODEX_SESSION_ID               Override pinned session ID externally (when --tag unset)
@@ -1268,8 +1277,11 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any], list[str]]:
         "model_explicit": False,
         "effort": default_effort,
         "effort_explicit": False,
-        "permission_mode": (os.environ.get("CODEX_PERMISSION_MODE") or "").strip()
-        or DEFAULT_PERMISSION_MODE,
+        "permission_mode": None,
+        "security_profile": None,
+        "security_execution": None,
+        "security_json": None,
+        "security_resolution": None,
         "process_model": default_pm,
         "tag": "",
         "prompt_file": "",
@@ -1322,6 +1334,27 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any], list[str]]:
             opts["permission_mode"] = rest[i]
         elif arg.startswith("--permission-mode=") or arg.startswith("--permission="):
             opts["permission_mode"] = arg.split("=", 1)[1]
+        elif arg == "--security-profile":
+            i += 1
+            if i >= len(rest):
+                raise CodexClientError("--security-profile requires a profile name.")
+            opts["security_profile"] = rest[i]
+        elif arg.startswith("--security-profile="):
+            opts["security_profile"] = arg.split("=", 1)[1]
+        elif arg == "--security-execution":
+            i += 1
+            if i >= len(rest):
+                raise CodexClientError("--security-execution requires none, sandboxed, or unrestricted.")
+            opts["security_execution"] = rest[i]
+        elif arg.startswith("--security-execution="):
+            opts["security_execution"] = arg.split("=", 1)[1]
+        elif arg == "--security-json":
+            i += 1
+            if i >= len(rest):
+                raise CodexClientError("--security-json requires a JSON object.")
+            opts["security_json"] = rest[i]
+        elif arg.startswith("--security-json="):
+            opts["security_json"] = arg.split("=", 1)[1]
         elif arg == "--process-model":
             i += 1
             if i >= len(rest):
@@ -1409,13 +1442,32 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any], list[str]]:
             positional.append(arg)
         i += 1
 
-    lowered_perm = str(opts["permission_mode"]).strip().lower()
+    if cmd in ("ephemeral", "run", "continue", "new", "resume"):
+        try:
+            sec_res, perm = security_policy.resolve_adapter_security(
+                "codex",
+                permission_mode=opts.get("permission_mode"),
+                security_profile=opts.get("security_profile"),
+                security_execution=opts.get("security_execution"),
+                security_json=opts.get("security_json"),
+                cwd=opts.get("cwd") or os.getcwd(),
+                binary=opts.get("codex_bin"),
+            )
+        except security_policy.SecurityPolicyError as exc:
+            raise CodexClientError(str(exc)) from exc
+        opts["security_resolution"] = sec_res
+    else:
+        perm = opts.get("permission_mode")
+        if perm is None:
+            perm = DEFAULT_PERMISSION_MODE
+
+    lowered_perm = str(perm).strip().lower()
     if lowered_perm in PERMISSION_MODE_MAP:
         opts["permission_mode"] = lowered_perm
     elif cmd in ("ephemeral", "run", "continue", "new", "resume"):
         valid = sorted(PERMISSION_MODE_MAP.keys())
         raise CodexClientError(
-            f"Invalid permission mode '{opts['permission_mode']}'. Expected one of: {', '.join(valid)}"
+            f"Invalid permission mode '{perm}'. Expected one of: {', '.join(valid)}"
         )
 
     return cmd, opts, positional
@@ -1670,6 +1722,11 @@ def handle_turn(
             "turnEndedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
 
+        security_policy.attach_security(
+            payload,
+            opts.get("security_resolution"),
+            legacy_permission=str(opts.get("permission_mode") or ""),
+        )
         if opts["json_out"]:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
 
@@ -1707,6 +1764,11 @@ def handle_turn(
                 "exitCode": 128 + sig,
                 "interrupted": True,
             }
+            security_policy.attach_security(
+                partial,
+                opts.get("security_resolution"),
+                legacy_permission=str(opts.get("permission_mode") or ""),
+            )
             export_dest = (
                 pathlib.Path(opts["export_path"])
                 if opts["export_path"]

@@ -2,6 +2,10 @@
 
 Transport: local subprocess — `opencode run` spawns the agent runtime, emits a JSONL event stream on stdout with `--format json`, exits at turn end. No network control plane, no auth handshake for zero-cost zen models. Binary at `~/.opencode/bin/opencode` — install pinned: `curl -fsSL https://opencode.ai/install | bash -s -- --version 1.19.6`. **Do not install unpinned**: v2.x breaks the cli shape this client depends on (`--dir` gone, `--variant` folded into `provider/model#variant`) — adaptation is a tracked follow-up, not done. Linux caveat: the `npm:`-plugin providers (freeai, nvidia — every BYOK route) fail in opencode's linux build with upstream `Unexpected server error` even though the same config works on mac — verified 2026-12-25, not a fleet bug; zen built-ins are the only linux free path until upstream fixes it.
 
+## Normalized security input
+
+Execution commands accept `--security-profile read-only|workspace-write|strict-review|unrestricted`, optional `--security-execution none|sandboxed|unrestricted|any`, or `--security-json '<object>'`. Every execution needs one of these or an explicit `-p`; nothing is assumed. These normalized options are mutually exclusive with explicit legacy `-p/--permission`; the adapter resolves them before provider startup and either uses the native translation or exits 2 without creating a worker. The export's `security` object records the enforcement evidence. This does not make a git worktree a sandbox; see `../SKILL.md` for the external-boundary requirement.
+
 ## Invocation surface used
 | flag | purpose |
 |---|---|

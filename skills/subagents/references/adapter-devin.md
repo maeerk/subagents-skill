@@ -4,10 +4,10 @@ Transport: `devin acp` JSON-RPC (`scripts/devin-acp-client.py`). Models: LIVE �
 
 ## Specifics
 - auth: per-connection, never persists — `devin-browser` method silent ~1s when signed in; headless `DEVIN_API_KEY`. Never scrape sessions.db or use `devin -p`
-- permission `auto` (ACP `ask`, prompts auto-reject headless — verified `2026-12-25`) default; `accept-edits` approves `edit`-kind calls only; `read-only`/`readonly`/`plan`/`smart`/`dangerous`/`bypass`/`agent-full-access`; unknown `-p` values hard-error
+- permission no default; `auto` (ACP `ask`, prompts auto-reject headless — verified `2026-12-25`); `accept-edits` approves `edit`-kind calls only; `read-only`/`readonly`/`plan`/`smart`/`dangerous`/`bypass`/`agent-full-access`; unknown `-p` values hard-error
 - ephemeral auto-deletes via `session/delete` at turn end; persistent uses `session/load` + `session/close` unlock
 - extras: `--agent-type summarizer|review|codemap`, `--cloud` (ignores model)
-- quota: daily AND weekly windows + operational throttle — `quota --json` free (45s cache)
+- quota: daily AND weekly windows + operational throttle — `quota --json` free (45s cache). The service omits a used-up window's percentage and sends only its reset time; the client reads that as 0% (seen `2026-12-25`). `quota-summary.py --recommend` then lists devin last instead of excluding it, since the free `swe-*` throttle is separate
 
 ## Field notes
 - swe families FREE — the bulk-workhorse lanes; vendor models metered (ask owner once)

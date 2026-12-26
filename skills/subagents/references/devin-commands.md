@@ -1,5 +1,9 @@
 # Devin ACP Reference & Flags
 
+## Normalized security input
+
+Execution commands accept `--security-profile read-only|workspace-write|strict-review|unrestricted`, optional `--security-execution none|sandboxed|unrestricted|any`, or `--security-json '<object>'`. Every execution needs one of these or an explicit `-p`; nothing is assumed. These normalized options are mutually exclusive with explicit legacy `-p/--permission`; the adapter resolves them before provider startup and either uses the native translation or exits 2 without creating a worker. The export's `security` object records the enforcement evidence. This does not make a git worktree a sandbox; see `../SKILL.md` for the external-boundary requirement.
+
 ## ACP Protocol Lifecycle (`devin acp`)
 
 `scripts/devin-acp-client.py` communicates with `devin acp` over stdio using newline-delimited JSON-RPC 2.0 (`protocolVersion: 1`):
@@ -22,10 +26,10 @@
 | `dangerous`, `bypass`, `agent-full-access`, `full-access` | `bypass` | Auto-approves all tool calls & `session/request_permission` |
 | `accept-edits`, `workspace-write`, `code` | `accept-edits` | Auto-approves `edit`-kind tool calls only; rejects other kinds |
 | `smart` | `smart` | Auto-approves actions judged safe |
-| `auto` *(default)*, `ask`, `read-only`, `readonly` | `ask` | Read-only / headless prompts auto-reject (verified `2026-12-25`) |
+| `auto`, `ask`, `read-only`, `readonly` | `ask` | Read-only / headless prompts auto-reject (verified `2026-12-25`) |
 | `plan` | `plan` | Planning mode without code edits |
 
-Unknown `-p` values hard-error with the valid mode list; missing preferred option kinds return `cancelled` (never falling back to `options[0]`).
+Unknown or empty `-p` values hard-error with the valid mode list; missing preferred option kinds return `cancelled` (never falling back to `options[0]`).
 
 ## Session Pinning & Cleanup
 

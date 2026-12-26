@@ -25,6 +25,12 @@ import time
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 try:
+    import security_policy
+except ModuleNotFoundError:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import security_policy
+
+try:
     import fcntl
 except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
@@ -54,7 +60,7 @@ PERMISSION_MAP: Dict[str, Tuple[bool, str]] = {
 
 
 def resolve_permission_mode(raw: str) -> Tuple[bool, str]:
-    key = (raw or DEFAULT_PERM).strip().lower()
+    key = (raw or "").strip().lower()  # an explicit empty value must fail, not become auto
     if key not in PERMISSION_MAP:
         valid = ", ".join(sorted(PERMISSION_MAP))
         raise JunieAcpError(f"Invalid permission mode '{raw}'. Expected one of: {valid}")
@@ -297,7 +303,7 @@ class JunieAcpClient:
     ) -> None:
         self.junie_bin = junie_bin
         self.cwd = cwd
-        self.perm_mode = (perm_mode or DEFAULT_PERM).lower().strip()
+        self.perm_mode = (perm_mode or "").lower().strip()
         self.skip_permissions, self.native_mode = resolve_permission_mode(self.perm_mode)
         self.verbosity = verbosity
         self.stream_text = stream_text
@@ -713,6 +719,7 @@ def execute_turn(
     export_path: Optional[str],
     force: bool,
     auth_token: str,
+    security_resolution: Optional[Dict[str, Any]] = None,
 ) -> int:
     pin = load_pin(state_dir, cwd, tag) if mode in ("new", "continue", "run") else None
     if mode == "new" and pin and not force:
@@ -810,6 +817,7 @@ def execute_turn(
         effort=effort,
         stop_reason=prompt_res.get("stopReason"),
     )
+    security_policy.attach_security(payload, security_resolution, legacy_permission=perm)
     write_export(export_path, payload)
 
     if json_out:
@@ -825,7 +833,11 @@ def parse_cli(argv: Sequence[str]) -> Tuple[str, Dict[str, Any], List[str]]:
     opts: Dict[str, Any] = {
         "model": os.environ.get("JUNIE_SUBAGENT_MODEL", DEFAULT_MODEL),
         "effort": os.environ.get("JUNIE_SUBAGENT_EFFORT") or DEFAULT_EFFORT,
-        "perm": os.environ.get("JUNIE_SUBAGENT_PERM", DEFAULT_PERM),
+        "perm": None,
+        "security_profile": None,
+        "security_execution": None,
+        "security_json": None,
+        "security_resolution": None,
         "tag": "",
         "file": None,
         "cwd": None,
@@ -860,9 +872,24 @@ def parse_cli(argv: Sequence[str]) -> Tuple[str, Dict[str, Any], List[str]]:
         elif tok.startswith("--effort="):
             opts["effort"] = tok.split("=", 1)[1]
         elif tok in ("-p", "--permission", "--permission-mode", "--perm"):
-            opts["perm"] = next(it, "")
+            value = next(it, None)
+            if value is None:
+                raise JunieAcpError(f"{tok} requires a permission mode.")
+            opts["perm"] = value
         elif tok.startswith("--permission-mode=") or tok.startswith("--permission="):
             opts["perm"] = tok.split("=", 1)[1]
+        elif tok == "--security-profile":
+            opts["security_profile"] = next(it, "")
+        elif tok.startswith("--security-profile="):
+            opts["security_profile"] = tok.split("=", 1)[1]
+        elif tok == "--security-execution":
+            opts["security_execution"] = next(it, "")
+        elif tok.startswith("--security-execution="):
+            opts["security_execution"] = tok.split("=", 1)[1]
+        elif tok == "--security-json":
+            opts["security_json"] = next(it, "")
+        elif tok.startswith("--security-json="):
+            opts["security_json"] = tok.split("=", 1)[1]
         elif tok in ("-t", "--tag"):
             opts["tag"] = next(it, "")
         elif tok.startswith("--tag="):
@@ -926,6 +953,19 @@ def parse_cli(argv: Sequence[str]) -> Tuple[str, Dict[str, Any], List[str]]:
                     f"(If this is really your prompt, use the explicit subcommand: ephemeral '{first_tok} …')"
                 )
     if subcmd in ("ephemeral", "new", "continue", "run"):
+        try:
+            sec_res, perm = security_policy.resolve_adapter_security(
+                "junie",
+                permission_mode=opts.get("perm"),
+                security_profile=opts.get("security_profile"),
+                security_execution=opts.get("security_execution"),
+                security_json=opts.get("security_json"),
+                cwd=opts.get("cwd") or os.getcwd(),
+            )
+        except security_policy.SecurityPolicyError as exc:
+            raise JunieAcpError(str(exc)) from exc
+        opts["security_resolution"] = sec_res
+        opts["perm"] = perm
         resolve_permission_mode(opts["perm"])
     return subcmd, opts, pos
 
@@ -941,7 +981,9 @@ Usage:
 Options:
   -m, --model <id[effort]>   Model id (default: {DEFAULT_MODEL})
   -E, --effort <level>       Effort: minimal|low|medium|high|xhigh|max
-  -p, --permission-mode <m>  auto|accept-edits|dangerous|read-only|plan
+  -p, --permission-mode <m>  auto|accept-edits|dangerous|read-only|plan (required unless
+                             --security-profile is given; no default)
+      --security-profile <p> read-only|workspace-write|strict-review|unrestricted
   -t, --tag <name>           Session pin tag for persistent workspaces
   -f, --file <path>          Read prompt from file (or '-' for stdin)
   -C, --cwd <dir>            Workspace directory
@@ -1012,6 +1054,7 @@ def main(argv: Sequence[str]) -> int:
         export_path=opts["export"],
         force=opts["force"],
         auth_token=opts["auth"],
+        security_resolution=opts.get("security_resolution"),
     )
 
 

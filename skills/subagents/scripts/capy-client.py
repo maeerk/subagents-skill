@@ -18,6 +18,7 @@ Unified interface (mirrors the other provider clients):
   setup       interactive discovery: write config (deviceId/projectId)
 """
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -26,6 +27,12 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+
+try:
+    import security_policy
+except ModuleNotFoundError:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import security_policy
 
 API_BASE = os.environ.get("CAPY_API_BASE", "https://api.capy.ai/api/v1")
 CONFIG_DIR = pathlib.Path(os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config")) / "capy-subagent"
@@ -43,7 +50,7 @@ CAPY_ALLOWED_MODES = frozenset({
 
 
 def resolve_permission_mode(raw: str) -> str:
-    key = (raw or DEFAULT_PERMISSION_MODE).strip().lower()
+    key = (raw or "").strip().lower()  # an explicit empty value must fail, not become auto
     if key in CAPY_REFUSED_MODES:
         raise ValueError(
             f"capy ignores -p and writes with full disk access on the paired dock; "
@@ -79,7 +86,11 @@ def load_config():
     return cfg
 
 
+_last_http_error = None
+
+
 def api(cfg, method, path, body=None, timeout=60):
+    global _last_http_error
     key = cfg.get("apiKey")
     if not key:
         die("no API key — set CAPY_API_KEY or run `capy-client.py setup`")
@@ -105,6 +116,7 @@ def api(cfg, method, path, body=None, timeout=60):
                 time.sleep(min(int(wait), 30))
                 continue
             tag = err.get("_tag", "unknown")
+            _last_http_error = e.code
             die(f"API {method} {path} failed [{e.code}] {tag}: {err.get('message', raw[:200])}")
         except urllib.error.URLError as e:
             if attempt < 5:
@@ -156,6 +168,52 @@ def norm_model(m):
     return m if "/" in m else f"particle/{m}" if m.startswith("particle") else m
 
 
+def apply_dispatch_identity(args, cwd, message):
+    """Resolve optional orchestrator dispatch metadata into deterministic Capy idempotency keys.
+
+    A retry of the same logical wave dispatch must not mint fresh server-side ids. Direct
+    ad-hoc calls retain random UUIDs so unrelated manual invocations never collide.
+    """
+    dispatch_id = (getattr(args, "dispatch_id", None) or os.environ.get("SUBAGENT_DISPATCH_ID") or "").strip()
+    if dispatch_id:
+        digest = hashlib.sha256(message.encode("utf-8")).hexdigest()
+        seed = f"subagents-capy:{dispatch_id}:{cwd}:{digest}"
+        request_id = str(uuid.uuid5(uuid.NAMESPACE_URL, seed + ":thread-create"))
+        client_key = str(uuid.uuid5(uuid.NAMESPACE_URL, seed + ":first-message"))
+    else:
+        dispatch_id = None
+        request_id = str(uuid.uuid4())
+        client_key = str(uuid.uuid4())
+    args.dispatch_id_resolved = dispatch_id
+    args.capy_request_id = request_id
+    args.capy_client_key = client_key
+    return dispatch_id, request_id, client_key
+
+
+# A definite refusal: no thread or message was created. Anything else is unclear.
+CAPY_REJECTED_STATUSES = frozenset({400, 401, 402, 403, 404, 422, 429})
+
+
+def post_dispatch(args, cfg, path, body):
+    """POST work to capy, leaving <export>.dispatched behind whenever it may be running.
+
+    wave-launch reads the marker: a lane without it never reached the cloud.
+    """
+    global _last_http_error
+    export = getattr(args, "export", None)
+    marker = pathlib.Path(f"{export}.dispatched") if export else None
+    if marker:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    _last_http_error = None
+    try:
+        return api(cfg, "POST", path, body)
+    except SystemExit:
+        if marker and _last_http_error in CAPY_REJECTED_STATUSES:
+            marker.unlink(missing_ok=True)
+        raise
+
+
 def _stream_once(cfg, thread_id, timeout_s, cursor=None, verbose=0):
     """Open stream?until=run and collect frames. Returns dict with reply text, tool calls,
     transcript time bounds, outcome and last cursor."""
@@ -168,7 +226,8 @@ def _stream_once(cfg, thread_id, timeout_s, cursor=None, verbose=0):
     if cursor:
         req.add_header("Last-Event-ID", cursor)
     out = {"replyFragments": {}, "toolCalls": [], "transcript": [], "turns": 0,
-           "firstTs": None, "lastTs": None, "outcome": None, "status": None, "cursor": cursor}
+           "firstTs": None, "lastTs": None, "outcome": None, "status": None, "cursor": cursor,
+           "_verbose": verbose}
     deadline = time.time() + timeout_s
     event, data_lines, ev_id = None, [], None
 
@@ -457,8 +516,9 @@ def write_export(path, payload):
     tmp.replace(target)
 
 
-def run_turn(cfg, thread_id, text, timeout_s, verbose=0):
-    api(cfg, "POST", f"/threads/{thread_id}/message", {"text": text, "clientKey": str(uuid.uuid4())})
+def run_turn(cfg, thread_id, text, timeout_s, verbose=0, client_key=None, args=None):
+    body = {"text": text, "clientKey": client_key or str(uuid.uuid4())}
+    post_dispatch(args, cfg, f"/threads/{thread_id}/message", body)
     time.sleep(2)  # admit lag before stream opens, per API guidance
     return stream_run(cfg, thread_id, timeout_s, verbose=verbose)
 
@@ -563,7 +623,7 @@ def make_export(args, thread_id, stream, usage, cost, started, ended):
         or bool(stream.get("incomplete") or stream.get("needsInput"))
     )
     stop_reason = "cancelled" if interrupted else outcome
-    return {
+    payload = {
         "sessionId": thread_id,
         "model": getattr(args, "model", None),
         "turnStartedAt": started,
@@ -577,14 +637,35 @@ def make_export(args, thread_id, stream, usage, cost, started, ended):
         "usage": usage,
         "toolCalls": tool_list,
         "interrupted": interrupted,
-        "provider_meta": {"transport": "capy-cloud-api", "status": stream.get("threadStatus") or stream.get("status"), "reattaches": stream.get("reattaches", 0), "incomplete": bool(stream.get("incomplete")), "needsInput": bool(stream.get("needsInput"))},
+        "provider_meta": {
+            "transport": "capy-cloud-api",
+            "status": stream.get("threadStatus") or stream.get("status"),
+            "reattaches": stream.get("reattaches", 0),
+            "incomplete": bool(stream.get("incomplete")),
+            "needsInput": bool(stream.get("needsInput")),
+            "dispatchId": getattr(args, "dispatch_id_resolved", None),
+            "requestId": getattr(args, "capy_request_id", None),
+            "clientKey": getattr(args, "capy_client_key", None),
+        },
     }
+    security_policy.attach_security(payload, getattr(args, "security_resolution", None), legacy_permission=getattr(args, "permission", None))
+    return payload
 
 
 def _check_perm(args):
     try:
-        resolve_permission_mode(getattr(args, "permission", DEFAULT_PERMISSION_MODE))
-    except ValueError as exc:
+        sec_res, perm = security_policy.resolve_adapter_security(
+            "capy",
+            permission_mode=getattr(args, "permission", None),
+            security_profile=getattr(args, "security_profile", None),
+            security_execution=getattr(args, "security_execution", None),
+            security_json=getattr(args, "security_json", None),
+            cwd=getattr(args, "cwd", None) or os.getcwd(),
+        )
+        args.security_resolution = sec_res
+        args.permission = perm
+        resolve_permission_mode(perm)
+    except (ValueError, security_policy.SecurityPolicyError) as exc:
         die(str(exc), 2)
 
 
@@ -594,8 +675,9 @@ def cmd_ephemeral(args):
     device = resolve_device(cfg, args.device)
     text = read_brief(args)
     cwd = str(pathlib.Path(args.cwd).resolve())
+    apply_dispatch_identity(args, cwd, text)
     body = {
-        "requestId": str(uuid.uuid4()),
+        "requestId": args.capy_request_id,
         "message": text,
         "model": {"modelId": norm_model(args.model), "reasoningMode": args.effort},
         "device": {"deviceId": device, "workspace": {"kind": "worktree"}},
@@ -604,7 +686,7 @@ def cmd_ephemeral(args):
         body["projectId"] = cfg["projectId"]
     if getattr(args, "verbose", 0):
         print("  [capy] creating thread…", file=sys.stderr)
-    thread = api(cfg, "POST", "/threads", body)
+    thread = post_dispatch(args, cfg, "/threads", body)
     tid = thread.get("id")
     if not tid:
         die("thread creation returned no id")
@@ -646,19 +728,23 @@ def cmd_new(args):
     if existing and not args.force:
         die(f"workspace already has pinned thread {existing['threadId']} — use continue, or --force to replace")
     text = read_brief(args)
+    apply_dispatch_identity(args, cwd, text)
     body = {
-        "requestId": str(uuid.uuid4()),
+        "requestId": args.capy_request_id,
         "message": text,
         "model": {"modelId": norm_model(args.model), "reasoningMode": args.effort},
         "device": {"deviceId": device, "workspace": {"kind": "worktree"}},
     }
     if cfg.get("projectId"):
         body["projectId"] = cfg["projectId"]
-    thread = api(cfg, "POST", "/threads", body)
+    thread = post_dispatch(args, cfg, "/threads", body)
     tid = thread.get("id")
     save_pin(cwd, {"threadId": tid, "managed": True, "cwd": cwd, "createdAt": time.time(),
                    "tag": getattr(args, "tag", None) or "default",
-                   "model": norm_model(args.model), "effort": args.effort})
+                   "model": norm_model(args.model), "effort": args.effort,
+                   "dispatchId": getattr(args, "dispatch_id_resolved", None),
+                   "requestId": getattr(args, "capy_request_id", None),
+                   "clientKey": getattr(args, "capy_client_key", None)})
     stream = stream_run(cfg, tid, args.timeout, verbose=args.verbose)
     thread_end = api(cfg, "GET", f"/threads/{tid}")
     usage, cost = usage_payload_from_thread(cfg, tid, thread_end)
@@ -689,8 +775,9 @@ def cmd_continue(args):
     if not pin:
         die(f"no pinned thread for {cwd} tag '{getattr(args, 'tag', None) or 'default'}' — run `new` first")
     text = read_brief(args)
+    apply_dispatch_identity(args, cwd, text)
     tid = pin["threadId"]
-    stream = run_turn(cfg, tid, text, args.timeout, verbose=args.verbose)
+    stream = run_turn(cfg, tid, text, args.timeout, verbose=args.verbose, client_key=args.capy_client_key, args=args)
     thread_end = api(cfg, "GET", f"/threads/{tid}")
     usage, cost = usage_payload_from_thread(cfg, tid, thread_end)
     if args.export:
@@ -887,12 +974,17 @@ def main():
         sp.add_argument("-m", "--model", default="particle/particle-1")
         sp.add_argument("-E", "--effort", default="high",
                         choices=["none", "instant", "minimal", "low", "medium", "high", "xhigh", "max"])
-        sp.add_argument("-p", "--permission", "--permission-mode", dest="permission", default=DEFAULT_PERMISSION_MODE)
+        sp.add_argument("-p", "--permission", "--permission-mode", dest="permission", default=None,
+                        help="required unless --security-profile is given; no default")
+        sp.add_argument("--security-profile", default=None)
+        sp.add_argument("--security-execution", default=None, choices=["none", "sandboxed", "unrestricted", "any"])
+        sp.add_argument("--security-json", default=None)
         sp.add_argument("-C", "--cwd", default=os.getcwd())
         sp.add_argument("-f", "--file")
         sp.add_argument("--export")
         sp.add_argument("--timeout", type=int, default=timeout_default, help="seconds (fleet-uniform units)")
         sp.add_argument("-t", "--tag", default=None)
+        sp.add_argument("--dispatch-id", default=None, help="orchestrator dispatch id used for deterministic idempotency keys")
         sp.add_argument("--device")
         sp.add_argument("--json", action="store_true")
         sp.add_argument("-v", "--verbose", type=int, default=int(os.environ.get("CAPY_SUBAGENT_VERBOSITY", "0")),

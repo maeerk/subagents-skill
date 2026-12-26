@@ -1,5 +1,9 @@
 # Junie ACP Reference & Flags
 
+## Normalized security input
+
+Execution commands accept `--security-profile read-only|workspace-write|strict-review|unrestricted`, optional `--security-execution none|sandboxed|unrestricted|any`, or `--security-json '<object>'`. Every execution needs one of these or an explicit `-p`; nothing is assumed. These normalized options are mutually exclusive with explicit legacy `-p/--permission`; the adapter resolves them before provider startup and either uses the native translation or exits 2 without creating a worker. The export's `security` object records the enforcement evidence. This does not make a git worktree a sandbox; see `../SKILL.md` for the external-boundary requirement.
+
 ## ACP Protocol Lifecycle (`junie --acp true`)
 
 `scripts/junie-acp-client.py` communicates with `junie --acp true` over stdio using newline-delimited JSON-RPC 2.0:
@@ -18,12 +22,12 @@
 
 | CLI `-p` | skip-permissions + native mode | Behavior headless |
 |---|---|---|
-| `auto` (default), `smart` | yes + `auto` | **approves EVERYTHING — writes files without asking (probe-verified)** |
+| `auto`, `smart` | yes + `auto` | **approves EVERYTHING — writes files without asking (probe-verified)** |
 | `accept-edits`, `workspace-write`, `code`, `edit` | no + `accept-edits` | approves `edit`-kind tool calls only; shell/web auto-rejected |
 | `ask`, `plan`, `read-only`, `readonly` | no + native mode | permission requests auto-reject → effectively read-only; use for review lanes |
 | `dangerous`, `bypass`, `yolo`, `agent-full-access` | yes + `bypass` | no mediation at all |
 
-Unknown `-p` values hard-error with the valid mode list. `junie-lite` free promotional access is treated as deadline `2026-12-31` until rechecked.
+Unknown or empty `-p` values hard-error with the valid mode list. `junie-lite` free promotional access is treated as deadline `2026-12-31` until rechecked.
 
 ## Timeouts
 

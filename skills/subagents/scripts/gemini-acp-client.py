@@ -30,6 +30,12 @@ import time
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 try:
+    import security_policy
+except ModuleNotFoundError:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import security_policy
+
+try:
     import fcntl
 except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
@@ -49,6 +55,11 @@ CLIENT_VERSION = "1.0.0"
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 BRACKET_EFFORT_RE = re.compile(r"^(.+)\[([A-Za-z0-9][A-Za-z0-9_-]{0,31})\]$")
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+QUOTA_EXIT = 75  # EX_TEMPFAIL: refused for quota — telemetry must not score it as a model failure
+# agy reports a refusal as ordinary answer text ending the turn, so only the last line tells.
+QUOTA_NOTICE = re.compile(r"\u26a0 Individual quota reached\.[^\n]*\s*\Z")
 
 
 class GeminiClientError(RuntimeError):
@@ -360,7 +371,7 @@ def _mode_lookup_key(raw: str) -> str:
 
 def normalize_permission_mode(raw: str) -> Tuple[str, bool, str]:
     """Return (native_acp_mode, use_skip_permissions_flag, canonical_label)."""
-    key = _mode_lookup_key(raw or DEFAULT_PERMISSION_MODE)
+    key = _mode_lookup_key(raw or "")  # an explicit empty value must fail, not become auto
     table: Dict[str, Tuple[str, bool, str]] = {
         "bypass": ("auto", True, "bypass"),
         "bypasspermissions": ("auto", True, "bypass"),
@@ -1261,6 +1272,9 @@ def handle_turn(
 
     native_mode, mapped_skip, canonical_mode = normalize_permission_mode(str(opts["permission_mode"]))
     skip_permissions = bool(opts["dangerously_skip_permissions"]) or mapped_skip
+    sec_res = opts.get("security_resolution")
+    if sec_res and sec_res.get("profile") == "strict-review":
+        opts["sandbox"] = True
     ephemeral = bool(opts["ephemeral"])
     tag = str(opts["tag"])
     force_new = bool(opts["force_new"])
@@ -1366,6 +1380,15 @@ def handle_turn(
         payload["durationMs"] = round(turn_elapsed_ms, 1)
         payload["turnStartedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(turn_started_wall))
         payload["turnEndedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        security_policy.attach_security(
+            payload,
+            opts.get("security_resolution"),
+            legacy_permission=canonical_mode,
+        )
+        refused = QUOTA_NOTICE.search(str(payload.get("text") or ""))
+        if refused:
+            payload["isError"] = True
+            payload["exitCode"] = QUOTA_EXIT
         save_last_usage_snapshot(state_dir, sid, selection.get("modelId"), payload.get("usage"))
         full_text = str(payload.get("text") or "")
         if not opts["json_out"] and full_text and not full_text.endswith("\n"):
@@ -1399,6 +1422,9 @@ def handle_turn(
                 },
             )
 
+        if refused:
+            sys.stderr.write("gemini: quota refused: %s\n" % refused.group(0).strip())
+            return QUOTA_EXIT
         return 0
 
     except CancelledError:
@@ -1419,6 +1445,11 @@ def handle_turn(
             partial["isError"] = True
             partial["exitCode"] = 128 + sig
             partial["interrupted"] = True
+            security_policy.attach_security(
+                partial,
+                opts.get("security_resolution"),
+                legacy_permission=canonical_mode,
+            )
             export_dest = (
                 pathlib.Path(str(opts["export_path"])).expanduser()
                 if opts["export_path"]
@@ -1491,7 +1522,9 @@ Options (for ephemeral, run, continue, new, resume):
   -E, --effort <level>           low|medium|high|xhigh|max (default: %s; max maps to xhigh when needed)
   -p, --permission-mode <mode>   auto|accept-edits|plan|default|bypass plus aliases
                                  agent-full-access|dangerous|workspace-write|smart|read-only|ask
-                                 (default: %s)
+                                 (required unless --security-profile is given; no default)
+  --security-profile <name>      read-only|workspace-write|strict-review|unrestricted
+                                 (instead of -p; see also --security-execution)
   -t, --tag <name>               Named persistent session slot within the workspace
   -f, --prompt-file <file>       Load prompt text from a file instead of argument
   -C, --cwd <dir>                Run inside <dir> (session is pinned per canonical dir)
@@ -1516,7 +1549,7 @@ Environment Variables:
   AGY_BIN                        Explicit path to agy executable
   GEMINI_SUBAGENT_MODEL          Default model (fallback: %s)
   GEMINI_SUBAGENT_EFFORT         Default effort (fallback: %s)
-  GEMINI_SUBAGENT_PERMISSION_MODE Default permission mode (fallback: %s)
+  GEMINI_SUBAGENT_PERMISSION_MODE Permission mode used when -p is omitted
   GEMINI_SUBAGENT_VERBOSITY      Default verbosity level 0-3 (fallback: 0)
   GEMINI_SUBAGENT_PROCESS_PER_SESSION 1/true to default to isolated worker processes
   GEMINI_SUBAGENT_SESSION_ID     Override pinned session ID externally (when --tag unset)
@@ -1524,7 +1557,7 @@ Environment Variables:
   GEMINI_SUBAGENT_AUTH_METHOD    Optional ACP auth method override
   GEMINI_API_KEY                 Optional Gemini Developer API key fallback auth
 """
-        % (default_model, default_effort, default_perm, default_model, default_effort, default_perm)
+        % (default_model, default_effort, default_model, default_effort)
     )
 
 
@@ -1562,7 +1595,11 @@ def parse_args(argv: List[str]) -> Tuple[str, Dict[str, Any], List[str]]:
         "model_explicit": bool(env_model),
         "effort": _parse_effort(env_effort) if env_effort else DEFAULT_EFFORT,
         "effort_explicit": bool(env_effort),
-        "permission_mode": (os.environ.get("GEMINI_SUBAGENT_PERMISSION_MODE") or "").strip() or DEFAULT_PERMISSION_MODE,
+        "permission_mode": None,
+        "security_profile": None,
+        "security_execution": None,
+        "security_json": None,
+        "security_resolution": None,
         "tag": "",
         "prompt_file": "",
         "cwd": "",
@@ -1617,6 +1654,27 @@ def parse_args(argv: List[str]) -> Tuple[str, Dict[str, Any], List[str]]:
             opts["permission_mode"] = rest[i]
         elif arg.startswith("--permission-mode=") or arg.startswith("--permission="):
             opts["permission_mode"] = arg.split("=", 1)[1]
+        elif arg == "--security-profile":
+            i += 1
+            if i >= len(rest):
+                raise GeminiClientError("--security-profile requires a profile name.")
+            opts["security_profile"] = rest[i]
+        elif arg.startswith("--security-profile="):
+            opts["security_profile"] = arg.split("=", 1)[1]
+        elif arg == "--security-execution":
+            i += 1
+            if i >= len(rest):
+                raise GeminiClientError("--security-execution requires none, sandboxed, or unrestricted.")
+            opts["security_execution"] = rest[i]
+        elif arg.startswith("--security-execution="):
+            opts["security_execution"] = arg.split("=", 1)[1]
+        elif arg == "--security-json":
+            i += 1
+            if i >= len(rest):
+                raise GeminiClientError("--security-json requires a JSON object.")
+            opts["security_json"] = rest[i]
+        elif arg.startswith("--security-json="):
+            opts["security_json"] = arg.split("=", 1)[1]
         elif arg in ("-t", "--tag"):
             i += 1
             if i >= len(rest):
@@ -1711,6 +1769,22 @@ def parse_args(argv: List[str]) -> Tuple[str, Dict[str, Any], List[str]]:
         os.environ["GEMINI_SUBAGENT_AUTH_METHOD"] = str(opts["auth_method"])
 
     if cmd in ("ephemeral", "run", "continue", "new", "resume"):
+        if opts["dangerously_skip_permissions"] and opts["permission_mode"] is None:
+            opts["permission_mode"] = "bypass"
+        try:
+            sec_res, perm = security_policy.resolve_adapter_security(
+                "gemini",
+                permission_mode=opts.get("permission_mode"),
+                security_profile=opts.get("security_profile"),
+                security_execution=opts.get("security_execution"),
+                security_json=opts.get("security_json"),
+                cwd=opts.get("cwd") or os.getcwd(),
+                binary=opts.get("agy_bin"),
+            )
+        except security_policy.SecurityPolicyError as exc:
+            raise GeminiClientError(str(exc)) from exc
+        opts["security_resolution"] = sec_res
+        opts["permission_mode"] = perm
         normalize_permission_mode(str(opts["permission_mode"]))
 
     return cmd, opts, positional

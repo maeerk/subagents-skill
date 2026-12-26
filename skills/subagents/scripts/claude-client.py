@@ -27,6 +27,12 @@ import tempfile
 import threading
 import time
 import uuid as uuidlib
+
+try:
+    import security_policy
+except ModuleNotFoundError:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import security_policy
 from typing import Any, Callable, Iterator
 
 try:
@@ -718,6 +724,9 @@ class ClaudePrintRunner:
         stream_text: bool = True,
         include_partial: bool = True,
         on_session_init: Callable[[str], None] | None = None,
+        restricted: bool = False,
+        tools: str | None = None,
+        allowed_tools: str | None = None,
     ) -> None:
         self.claude_bin = claude_bin
         self.cwd = cwd
@@ -728,6 +737,9 @@ class ClaudePrintRunner:
         self.stream_text = stream_text
         self.include_partial = include_partial
         self.on_session_init = on_session_init
+        self.restricted = restricted
+        self.tools = tools
+        self.allowed_tools = allowed_tools
 
         self.proc: subprocess.Popen[str] | None = None
         self.interrupt_signal: int | None = None
@@ -778,6 +790,12 @@ class ClaudePrintRunner:
             cmd.append("--dangerously-skip-permissions")
         else:
             cmd.extend(["--permission-mode", self.permission_mode])
+        if self.restricted:
+            cmd.extend(["--restricted", "--strict-mcp-config"])
+        if self.tools:
+            cmd.extend(["--tools", self.tools])
+        if self.allowed_tools:
+            cmd.extend(["--allowedTools", self.allowed_tools])
         return cmd
 
     def start_process(self, cmd: list[str]) -> None:
@@ -1203,7 +1221,9 @@ Options (for ephemeral, run, continue, new, resume):
   -p, --permission-mode <mode>   Native: bypassPermissions|acceptEdits|auto|dontAsk|manual|plan
                                  Aliases: dangerous|bypass|agent-full-access|accept-edits|
                                  workspace-write|code|smart|agent|ask|read-only
-                                 (default: {default_perm})
+                                 (required unless --security-profile is given; no default)
+  --security-profile <name>      read-only|workspace-write|strict-review|unrestricted
+                                 (instead of -p; see also --security-execution)
   -t, --tag <name>               Named persistent session slot within the workspace
   -f, --prompt-file <file>       Load prompt text from a file instead of argument
   -C, --cwd <dir>                Run inside <dir> (session is pinned per canonical dir)
@@ -1223,7 +1243,7 @@ Environment Variables:
   CLAUDE_BIN / CLAUDE_PATH       Explicit path to claude executable
   CLAUDE_SUBAGENT_MODEL          Default model (fallback: {DEFAULT_MODEL})
   CLAUDE_SUBAGENT_EFFORT         Default effort (fallback: {DEFAULT_EFFORT})
-  CLAUDE_SUBAGENT_PERMISSION_MODE Default permission mode (fallback: {DEFAULT_PERMISSION_MODE})
+  CLAUDE_SUBAGENT_PERMISSION_MODE Permission mode used when -p is omitted
   CLAUDE_SUBAGENT_VERBOSITY      Default verbosity level 0-3 (fallback: 0)
   CLAUDE_SUBAGENT_SESSION_ID     Override pinned session UUID externally (when --tag unset)
   CLAUDE_SUBAGENT_SESSION_FILE   Override workspace pin file path (when --tag unset)
@@ -1279,8 +1299,11 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any], list[str]]:
         "model_explicit": False,
         "effort": default_effort,
         "effort_explicit": False,
-        "permission_mode": (os.environ.get("CLAUDE_SUBAGENT_PERMISSION_MODE") or "").strip()
-        or DEFAULT_PERMISSION_MODE,
+        "permission_mode": None,
+        "security_profile": None,
+        "security_execution": None,
+        "security_json": None,
+        "security_resolution": None,
         "tag": "",
         "prompt_file": "",
         "cwd": "",
@@ -1336,6 +1359,27 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any], list[str]]:
             opts["permission_mode"] = rest[i]
         elif arg.startswith("--permission-mode=") or arg.startswith("--permission="):
             opts["permission_mode"] = arg.split("=", 1)[1]
+        elif arg == "--security-profile":
+            i += 1
+            if i >= len(rest):
+                raise ClaudeClientError("--security-profile requires a profile name.")
+            opts["security_profile"] = rest[i]
+        elif arg.startswith("--security-profile="):
+            opts["security_profile"] = arg.split("=", 1)[1]
+        elif arg == "--security-execution":
+            i += 1
+            if i >= len(rest):
+                raise ClaudeClientError("--security-execution requires none, sandboxed, or unrestricted.")
+            opts["security_execution"] = rest[i]
+        elif arg.startswith("--security-execution="):
+            opts["security_execution"] = arg.split("=", 1)[1]
+        elif arg == "--security-json":
+            i += 1
+            if i >= len(rest):
+                raise ClaudeClientError("--security-json requires a JSON object.")
+            opts["security_json"] = rest[i]
+        elif arg.startswith("--security-json="):
+            opts["security_json"] = arg.split("=", 1)[1]
         elif arg in ("-t", "--tag"):
             i += 1
             if i >= len(rest):
@@ -1425,7 +1469,20 @@ def parse_args(argv: list[str]) -> tuple[str, dict[str, Any], list[str]]:
         i += 1
 
     if cmd in ("ephemeral", "run", "continue", "new", "resume"):
-        opts["permission_mode"] = resolve_permission_mode(str(opts["permission_mode"]))
+        try:
+            sec_res, perm = security_policy.resolve_adapter_security(
+                "claude",
+                permission_mode=opts.get("permission_mode"),
+                security_profile=opts.get("security_profile"),
+                security_execution=opts.get("security_execution"),
+                security_json=opts.get("security_json"),
+                cwd=opts.get("cwd") or os.getcwd(),
+                binary=opts.get("claude_bin"),
+            )
+        except security_policy.SecurityPolicyError as exc:
+            raise ClaudeClientError(str(exc)) from exc
+        opts["security_resolution"] = sec_res
+        opts["permission_mode"] = resolve_permission_mode(str(perm))
 
     return cmd, opts, positional
 
@@ -1710,6 +1767,7 @@ def handle_turn(
         managed = created_new or session_is_managed(state_dir, pin_id)
         write_pin(state_dir, pin_path, pin_id, cwd_real, tag, managed=managed)
 
+    launch = (opts.get("security_resolution") or {}).get("launch") or {}
     runner = ClaudePrintRunner(
         claude_bin=claude_bin,
         cwd=cwd_real,
@@ -1720,6 +1778,9 @@ def handle_turn(
         stream_text=not bool(opts["json_out"]),
         include_partial=bool(opts["include_partial"]),
         on_session_init=_on_session_init,
+        restricted=bool(launch.get("restricted")),
+        tools=launch.get("tools"),
+        allowed_tools=launch.get("allowedTools"),
     )
 
     def _on_signal(signum: int, _frame: Any) -> None:
@@ -1764,6 +1825,11 @@ def handle_turn(
                 "interrupted": True,
             }
             partial = make_payload(partial_result)
+            security_policy.attach_security(
+                partial,
+                opts.get("security_resolution"),
+                legacy_permission=str(opts.get("permission_mode") or ""),
+            )
             partial["isError"] = True
             partial["exitCode"] = 128 + sig
             partial["interrupted"] = True
@@ -1794,6 +1860,11 @@ def handle_turn(
         sys.stdout.flush()
 
     payload = make_payload(result)
+    security_policy.attach_security(
+        payload,
+        opts.get("security_resolution"),
+        legacy_permission=str(opts.get("permission_mode") or ""),
+    )
     if opts["json_out"]:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
 

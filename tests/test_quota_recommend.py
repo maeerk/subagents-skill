@@ -10,6 +10,11 @@ qs = importlib.util.module_from_spec(spec)
 assert spec.loader is not None
 spec.loader.exec_module(qs)
 
+devin_spec = importlib.util.spec_from_file_location("devin_client", QUOTA_PATH.with_name("devin-acp-client.py"))
+devin_mod = importlib.util.module_from_spec(devin_spec)
+assert devin_spec.loader is not None
+devin_spec.loader.exec_module(devin_mod)
+
 
 def make_fixture():
     ordered = {
@@ -67,6 +72,22 @@ def make_fixture():
     return ordered, windows
 
 
+def fake_security_resolver(engine, profile):
+    supported = engine != "capy"
+    return {
+        "supported": supported,
+        "errors": [] if supported else ["full disk access"],
+        "nativePermission": "read-only" if supported else None,
+        "dimensions": {
+            "writeAccess": {
+                "level": "provider_enforced" if supported else "unsupported",
+                "mechanism": "test resolver",
+                "notes": "test enforcement note",
+            }
+        },
+    }
+
+
 class TestQuotaRecommend(unittest.TestCase):
     def test_free_before_subscription_before_unknown(self):
         ordered, windows = make_fixture()
@@ -84,17 +105,19 @@ class TestQuotaRecommend(unittest.TestCase):
 
     def test_require_read_only_excludes_capy_and_sets_perms(self):
         ordered, windows = make_fixture()
-        res = qs.recommend_lanes(ordered, windows, size="medium", require="read-only", as_of="2026-12-25")
+        res = qs.recommend_lanes(ordered, windows, size="medium", require="read-only", as_of="2026-12-25", security_resolver=fake_security_resolver)
         recs = res["recommendations"]
         by_p = {r["provider"]: r for r in recs}
         self.assertNotIn("capy", by_p)
         self.assertTrue(any(e["provider"] == "capy" for e in res["excluded"]))
         self.assertEqual(recs[0]["provider"], "devin")
-        self.assertEqual(by_p["devin"]["recommendedPermission"], "auto")
-        self.assertEqual(by_p["codex"]["recommendedPermission"], "auto")
-        for p in ("junie", "opencode", "claude"):
+        for p in ("devin", "codex", "junie", "opencode", "claude"):
             self.assertEqual(by_p[p]["recommendedPermission"], "read-only")
-            self.assertIn("-p read-only", by_p[p]["reason"])
+            self.assertEqual(by_p[p]["recommendedSecurityProfile"], "read-only")
+            self.assertEqual(by_p[p]["securityEnforcement"], "provider_enforced")
+            self.assertEqual(by_p[p]["securityEnforcementOwner"], "execution-layer")
+            self.assertIn("--security-profile read-only", by_p[p]["reason"])
+        self.assertEqual(res["query"]["securityEnforcementOwner"], "execution-layer")
 
     def test_proprietary_excludes_capy_and_opencode(self):
         ordered, windows = make_fixture()
@@ -159,6 +182,104 @@ class TestQuotaRecommend(unittest.TestCase):
         self.assertEqual(codex["tier"], "unknown")
         self.assertFalse(codex["quotaKnown"])
         self.assertIn("quota unknown", codex["reason"])
+
+    def _find(self, res, provider):
+        return next(r for r in res["recommendations"] if r["provider"] == provider)
+
+    def test_expired_reading_is_unknown_not_headroom(self):
+        ordered, windows = make_fixture()
+        windows = [w for w in windows if w["provider"] != "claude"]
+        # A cached five-hour window alone must not stand in for the expired weekly one.
+        windows += [
+            {"provider": "claude", "window": "five_hour", "remainingPercent": 100.0, "windowClass": "short", "dailyBudgetPercent": None},
+            {"provider": "claude", "window": "seven_day", "remainingPercent": 94.0, "resetAt": "2026-12-21T06:00:00Z", "windowClass": "long", "dailyBudgetPercent": None},
+        ]
+        res = qs.recommend_lanes(ordered, windows, size="medium", as_of="2026-12-25")
+        claude = self._find(res, "claude")
+        self.assertEqual(claude["tier"], "unknown")
+        self.assertIsNone(claude["headroomPercent"])
+        self.assertIn("quota unknown (cached reading expired; use --refresh)", claude["reason"])
+
+    def test_expired_reading_found_via_payload_unix_reset(self):
+        ordered, windows = make_fixture()
+        ordered["codex"]["windows"] = [{"name": "primary", "remainingPercent": 65.0, "resetAtUnix": 1766000000}]
+        res = qs.recommend_lanes(ordered, windows, size="medium", as_of="2026-12-25")
+        self.assertEqual(self._find(res, "codex")["tier"], "unknown")
+
+    def test_expired_exhausted_window_does_not_exclude(self):
+        ordered, windows = make_fixture()
+        windows.append({"provider": "claude", "window": "five_hour_old", "remainingPercent": 0.0, "resetAt": "2026-12-24T00:00:00Z", "windowClass": "short", "dailyBudgetPercent": None})
+        res = qs.recommend_lanes(ordered, windows, size="medium", as_of="2026-12-25")
+        self.assertEqual(self._find(res, "claude")["headroomPercent"], 38.0)
+
+    def test_old_reading_states_its_age(self):
+        ordered, windows = make_fixture()
+        ordered["claude"]["fetchedAt"] = "2026-12-24T04:00:00Z"
+        ordered["codex"]["fetchedAt"] = "2026-12-24T23:50:00Z"
+        res = qs.recommend_lanes(ordered, windows, size="medium", as_of="2026-12-25")
+        self.assertIn("reading 20h old; use --refresh", self._find(res, "claude")["reason"])
+        self.assertNotIn("old", self._find(res, "codex")["reason"])
+
+    def test_gemini_headroom_ignores_claude_gpt_pool(self):
+        ordered, windows = make_fixture()
+        ordered["gemini"] = {"available": True, "windows": []}
+        windows += [
+            {"provider": "gemini", "window": "gemini:weekly", "remainingPercent": 90.0, "windowClass": "long", "dailyBudgetPercent": 15.0},
+            {"provider": "gemini", "window": "claude-gpt:weekly", "remainingPercent": 0.0, "windowClass": "long", "dailyBudgetPercent": 0.0},
+        ]
+        gemini = self._find(qs.recommend_lanes(ordered, windows, size="medium", as_of="2026-12-25"), "gemini")
+        self.assertEqual(gemini["headroomPercent"], 90.0)
+        self.assertIn("15.0%/d", gemini["reason"])
+
+    def test_opencode_kilo_alone_is_not_a_working_fallback(self):
+        ordered, windows = make_fixture()
+        ordered["opencode"] = {"available": True, "zenAvailable": False, "limitReached": True, "byokFreeRoutes": ["kilo"], "windows": []}
+        oc = self._find(qs.recommend_lanes(ordered, windows, size="medium", as_of="2026-12-25"), "opencode")
+        self.assertEqual(oc["tier"], "unknown")
+        self.assertFalse(oc["quotaKnown"])
+        self.assertNotIn("/auto", oc["model"])
+
+    def test_devin_without_windows_is_unknown(self):
+        ordered, windows = make_fixture()
+        ordered["devin"] = {"available": True, "windows": []}
+        windows = [w for w in windows if w["provider"] != "devin"]
+        res = qs.recommend_lanes(ordered, windows, size="medium", as_of="2026-12-25")
+        self.assertEqual(self._find(res, "devin")["tier"], "unknown")
+        self.assertNotEqual(res["recommendations"][0]["provider"], "devin")
+
+    def test_devin_used_up_window_stays_listed_last_with_note(self):
+        ordered, windows = make_fixture()
+        for w in windows:
+            if w["provider"] == "devin" and w["window"] == "weekly":
+                w["remainingPercent"] = 0.0
+        res = qs.recommend_lanes(ordered, windows, size="medium", as_of="2026-12-25")
+        last = res["recommendations"][-1]
+        self.assertEqual(last["provider"], "devin")
+        self.assertEqual(last["headroomPercent"], 0.0)
+        self.assertTrue(last["quotaKnown"])
+        self.assertIn("weekly quota used up; free swe models may still work", last["reason"])
+        self.assertNotIn("devin", {e["provider"] for e in res["excluded"]})
+
+
+class TestDevinQuotaReader(unittest.TestCase):
+    def _windows(self, plan_status):
+        payload = devin_mod._normalize_devin_quota({"userStatus": {"planStatus": plan_status}}, "2026-12-25T00:00:00Z")
+        return {w["name"]: w["remainingPercent"] for w in payload["windows"]}
+
+    def test_reset_without_percentage_means_used_up(self):
+        # The service omits zero values: only the reset time arrives once a window is empty.
+        self.assertEqual(
+            self._windows({"dailyQuotaRemainingPercent": 100, "dailyQuotaResetAtUnix": "1798272000",
+                           "weeklyQuotaResetAtUnix": "1798358400"}),
+            {"daily": 100.0, "weekly": 0.0},
+        )
+
+    def test_window_absent_entirely_stays_absent(self):
+        self.assertEqual(
+            self._windows({"dailyQuotaRemainingPercent": 64, "dailyQuotaResetAtUnix": "1798272000"}),
+            {"daily": 64.0},
+        )
+        self.assertEqual(self._windows({}), {})
 
 
 if __name__ == "__main__":
